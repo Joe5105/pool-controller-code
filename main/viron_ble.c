@@ -1,0 +1,206 @@
+// Viron protocol adapted from pbutterworth/pychlorinator (MIT).
+// See third_party/pychlorinator-LICENSE.txt. No equipment control writes.
+#include "viron_ble.h"
+#include "freertos/FreeRTOS.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "nvs.h"
+#include "host/ble_hs.h"
+#include "host/ble_gap.h"
+#include "host/ble_gatt.h"
+#include "mbedtls/aes.h"
+#include "mbedtls/platform_util.h"
+#include "os/os_mbuf.h"
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#define VUUID(lo,hi) BLE_UUID128_INIT(1,0x30,0x64,0x74,1,0x16,0x3f,0xa0,0x29,0x4e,0xb7,0x98,lo,hi,0,0x45)
+static const ble_uuid128_t svc=VUUID(1,0);
+enum {KEY,AUTH,STATE,SETUP,CAPS,TIMERS,STATS,SETTINGS,N};
+static const ble_uuid128_t ids[N]={VUUID(2,0),VUUID(3,0),VUUID(0,2),VUUID(2,2),VUUID(1,2),VUUID(4,2),VUUID(5,2),VUUID(6,2)};
+static const char *names[N]={"Session key","Authentication","State","Setup","Capabilities","Timers","Statistics","Settings"};
+static const uint8_t secret[16]={0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c};
+typedef struct {uint8_t version,type,addr[6];char code[17];} cfg_t;
+static cfg_t cfg;
+typedef struct {uint8_t data[N][20];int64_t timestamp;} sample_t;
+static sample_t sample,work;
+static portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
+static bool busy,valid,success;
+static const char *stage="Not configured";
+static int error;
+static uint16_t conn=BLE_HS_CONN_HANDLE_NONE,start,end,handle[N];
+static uint8_t key[16],auth_props;
+static unsigned step;
+static const char *TAG="VIRON_BLE";
+static void status(const char *s,int e){portENTER_CRITICAL(&lock);stage=s;error=e;portEXIT_CRITICAL(&lock);}
+bool viron_busy(void){portENTER_CRITICAL(&lock);bool b=busy;portEXIT_CRITICAL(&lock);return b;}
+static void finish(void){
+    mbedtls_platform_zeroize(key,sizeof(key));mbedtls_platform_zeroize(&work,sizeof(work));
+    conn=BLE_HS_CONN_HANDLE_NONE;
+    portENTER_CRITICAL(&lock);busy=false;portEXIT_CRITICAL(&lock);
+}
+void viron_reset(int reason){if(viron_busy()){status("Host reset",reason);finish();}}
+static void failed(const char *s,int e){
+    success=false;status(s,e);ESP_LOGW(TAG,"%s failed: %d",s,e);
+    if(conn==BLE_HS_CONN_HANDLE_NONE){finish();return;}
+    if(ble_gap_terminate(conn,BLE_ERR_REM_USER_CONN_TERM)==BLE_HS_ENOTCONN)finish();
+}
+static bool configured(void){return cfg.version==1&&cfg.code[0];}
+void viron_init(void){
+    nvs_handle_t h;
+    if(nvs_open("viron_ble",NVS_READONLY,&h)==ESP_OK){
+        size_t n=sizeof(cfg);
+        if(nvs_get_blob(h,"cfg",&cfg,&n)!=ESP_OK||n!=sizeof(cfg)||cfg.version!=1||cfg.type>1||cfg.code[16]!=0)memset(&cfg,0,sizeof(cfg));
+        nvs_close(h);
+    }
+    if(configured())status("Ready",0);
+}
+static int hex(char c){if(c>='0'&&c<='9')return c-'0';if(c>='A'&&c<='F')return c-'A'+10;if(c>='a'&&c<='f')return c-'a'+10;return -1;}
+static esp_err_t save(const char *address,int type,const char *code){
+    if(!address||strlen(address)!=17||type<0||type>1||!code||strlen(code)>16)return ESP_ERR_INVALID_ARG;
+    cfg_t next={.version=1,.type=type};
+    for(int i=0;i<6;i++){int a=hex(address[i*3]),b=hex(address[i*3+1]);if(a<0||b<0||(i<5&&address[i*3+2]!=':'))return ESP_ERR_INVALID_ARG;next.addr[5-i]=(a<<4)|b;}
+    if(!code[0]){
+        if(!configured()||cfg.type!=type||memcmp(cfg.addr,next.addr,6))return ESP_ERR_INVALID_ARG;
+        memcpy(next.code,cfg.code,sizeof(next.code));
+    }else memcpy(next.code,code,strlen(code));
+    nvs_handle_t h;esp_err_t rc=nvs_open("viron_ble",NVS_READWRITE,&h);
+    if(rc==ESP_OK){rc=nvs_set_blob(h,"cfg",&next,sizeof(next));if(rc==ESP_OK)rc=nvs_commit(h);nvs_close(h);}
+    if(rc==ESP_OK){portENTER_CRITICAL(&lock);cfg=next;valid=false;stage="Ready";error=0;portEXIT_CRITICAL(&lock);}
+    mbedtls_platform_zeroize(&next,sizeof(next));return rc;
+}
+static int decrypt(uint8_t d[20]){
+    uint8_t t[20];memcpy(t,d,4);
+    mbedtls_aes_context a;mbedtls_aes_init(&a);
+    int rc=mbedtls_aes_setkey_dec(&a,secret,128);
+    if(!rc)rc=mbedtls_aes_crypt_ecb(&a,MBEDTLS_AES_DECRYPT,d+4,t+4);
+    if(!rc)rc=mbedtls_aes_crypt_ecb(&a,MBEDTLS_AES_DECRYPT,t,d);
+    if(!rc){for(int i=0;i<16;i++)d[i]^=key[i];memcpy(d+16,t+16,4);}
+    mbedtls_aes_free(&a);mbedtls_platform_zeroize(t,sizeof(t));return rc;
+}
+static void next_read(void);
+static int auth_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_attr *a,void *arg){
+    (void)a;(void)arg;if(ch!=conn)return 0;
+    if(e->status){failed("Authentication write",e->status);return 0;}
+    step=STATE;next_read();return 0;
+}
+static int read_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_attr *a,void *arg){
+    (void)arg;if(ch!=conn)return 0;
+    unsigned n=step==KEY?16:20;
+    uint8_t data[20];
+    if(e->status||!a||!a->om||OS_MBUF_PKTLEN(a->om)!=n||os_mbuf_copydata(a->om,0,n,data)){
+        failed(names[step],e->status?e->status:-1);return 0;
+    }
+    if(step==KEY){
+        memcpy(key,data,16);for(unsigned i=0;i<strlen(cfg.code);i++)data[i]^=(uint8_t)cfg.code[i];
+        uint8_t token[16];mbedtls_aes_context aes;mbedtls_aes_init(&aes);
+        int rc=mbedtls_aes_setkey_enc(&aes,secret,128);
+        if(!rc)rc=mbedtls_aes_crypt_ecb(&aes,MBEDTLS_AES_ENCRYPT,data,token);
+        mbedtls_aes_free(&aes);mbedtls_platform_zeroize(data,sizeof(data));
+        status("Authenticating",0);step=AUTH;
+        if(!rc){
+            if(auth_props&BLE_GATT_CHR_PROP_WRITE)rc=ble_gattc_write_flat(conn,handle[AUTH],token,16,auth_cb,NULL);
+            else if(auth_props&BLE_GATT_CHR_PROP_WRITE_NO_RSP){
+                rc=ble_gattc_write_no_rsp_flat(conn,handle[AUTH],token,16);
+                if(!rc){step=STATE;next_read();}
+            }else rc=-2;
+        }
+        mbedtls_platform_zeroize(token,sizeof(token));
+        if(rc)failed("Authentication write",rc);
+        return 0;
+    }
+    int rc=decrypt(data);
+    if(rc){failed("Decrypt",rc);return 0;}
+    memcpy(work.data[step],data,20);mbedtls_platform_zeroize(data,sizeof(data));
+    if(++step<N){next_read();return 0;}
+    // Plausibility checks; a successful ATT write alone does not prove authentication.
+    uint8_t *s=work.data[STATE],*c=work.data[CAPS],*set=work.data[SETTINGS];
+    if(s[0]>2||s[1]>3||s[7]>7||s[8]>23||s[9]>59||s[10]>59||c[8]>2||c[9]>2||set[2]>2){
+        failed("Invalid decrypted data / check access code",-3);return 0;
+    }
+    work.timestamp=esp_timer_get_time();
+    portENTER_CRITICAL(&lock);sample=work;valid=true;stage="Read successful";error=0;portEXIT_CRITICAL(&lock);
+    success=true;ESP_LOGI(TAG,"Read-only Viron telemetry received");
+    if(ble_gap_terminate(conn,BLE_ERR_REM_USER_CONN_TERM)==BLE_HS_ENOTCONN)finish();
+    return 0;
+}
+static void next_read(void){
+    status(names[step],0);int rc=ble_gattc_read(conn,handle[step],read_cb,NULL);if(rc)failed(names[step],rc);
+}
+static int chr_cb(uint16_t ch,const struct ble_gatt_error *e,const struct ble_gatt_chr *c,void *arg){
+    (void)arg;if(ch!=conn)return 0;
+    if(e->status==0&&c){
+        for(int i=0;i<N;i++)if(!ble_uuid_cmp(&c->uuid.u,&ids[i].u)){handle[i]=c->val_handle;if(i==AUTH)auth_props=c->properties;}
+        return 0;
+    }
+    if(e->status!=BLE_HS_EDONE){failed("Characteristic discovery",e->status);return 0;}
+    for(int i=0;i<N;i++)if(!handle[i]){failed("Missing Viron characteristic",i+1);return 0;}
+    step=KEY;next_read();return 0;
+}
+static int svc_cb(uint16_t ch,const struct ble_gatt_error *e,const struct ble_gatt_svc *s,void *arg){
+    (void)arg;if(ch!=conn)return 0;
+    if(e->status==0&&s){start=s->start_handle;end=s->end_handle;return 0;}
+    if(e->status!=BLE_HS_EDONE||!start){failed("Viron service discovery",e->status==BLE_HS_EDONE?-1:e->status);return 0;}
+    status("Discovering characteristics",0);int rc=ble_gattc_disc_all_chrs(conn,start,end,chr_cb,NULL);
+    if(rc)failed("Characteristic discovery",rc);return 0;
+}
+static int gap(struct ble_gap_event *e,void *arg){
+    (void)arg;
+    if(e->type==BLE_GAP_EVENT_CONNECT){
+        if(e->connect.status){failed("Connection",e->connect.status);return 0;}
+        conn=e->connect.conn_handle;status("Discovering Viron service",0);
+        int rc=ble_gattc_disc_svc_by_uuid(conn,&svc.u,svc_cb,NULL);if(rc)failed("Service discovery",rc);
+    }else if(e->type==BLE_GAP_EVENT_DISCONNECT){
+        if(!success){portENTER_CRITICAL(&lock);if(error==0){stage="Disconnected before read completed";error=e->disconnect.reason;}portEXIT_CRITICAL(&lock);}
+        finish();
+    }
+    return 0;
+}
+static esp_err_t begin(uint8_t own){
+    if(!configured()||viron_busy())return ESP_ERR_INVALID_STATE;
+    memset(handle,0,sizeof(handle));memset(&work,0,sizeof(work));start=end=0;auth_props=0;success=false;
+    ble_addr_t peer={.type=cfg.type};memcpy(peer.val,cfg.addr,6);
+    portENTER_CRITICAL(&lock);busy=true;stage="Connecting";error=0;portEXIT_CRITICAL(&lock);
+    int rc=ble_gap_connect(own,&peer,10000,NULL,gap,NULL);
+    if(rc){failed("Connection start",rc);return ESP_FAIL;}return ESP_OK;
+}
+static uint16_t u16(const uint8_t *p){return p[0]|((uint16_t)p[1]<<8);}
+static uint32_t u32(const uint8_t *p){return p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
+void viron_status(cJSON *root){
+    sample_t snap;bool v,b,conf;int err;const char *s;uint8_t addr[6],type;
+    portENTER_CRITICAL(&lock);snap=sample;v=valid;b=busy;conf=configured();err=error;s=stage;type=cfg.type;memcpy(addr,cfg.addr,6);portEXIT_CRITICAL(&lock);
+    cJSON *j=cJSON_AddObjectToObject(root,"viron");if(!j)return;
+    cJSON_AddBoolToObject(j,"configured",conf);cJSON_AddBoolToObject(j,"busy",b);cJSON_AddBoolToObject(j,"valid",v);
+    cJSON_AddStringToObject(j,"stage",s);cJSON_AddNumberToObject(j,"error",err);
+    if(conf){char mac[18];snprintf(mac,sizeof(mac),"%02X:%02X:%02X:%02X:%02X:%02X",addr[5],addr[4],addr[3],addr[2],addr[1],addr[0]);cJSON_AddStringToObject(j,"address",mac);cJSON_AddNumberToObject(j,"address_type",type);}
+    if(!v)return;
+    const uint8_t *st=snap.data[STATE],*stats=snap.data[STATS],*settings=snap.data[SETTINGS],*setup=snap.data[SETUP];
+    cJSON_AddNumberToObject(j,"age_seconds",(esp_timer_get_time()-snap.timestamp)/1000000);
+    cJSON_AddNumberToObject(j,"ph",st[6]/10.0);cJSON_AddNumberToObject(j,"ph_target",setup[1]/10.0);
+    cJSON_AddNumberToObject(j,"chlorine_status",st[7]);cJSON_AddNumberToObject(j,"info_message",st[3]);
+    cJSON_AddBoolToObject(j,"low_salt",st[3]==131);cJSON_AddBoolToObject(j,"cell_running",st[5]&32);
+    cJSON_AddBoolToObject(j,"chemistry_valid",st[5]&2);cJSON_AddBoolToObject(j,"chemistry_current",st[5]&1);
+    cJSON_AddBoolToObject(j,"pump_running",st[5]&16);cJSON_AddNumberToObject(j,"cell_hours",u32(stats+8));
+    cJSON_AddNumberToObject(j,"low_salt_hours",u32(stats+12));cJSON_AddNumberToObject(j,"reversals",u16(stats+6));
+    cJSON_AddNumberToObject(j,"previous_day_cell_load",stats[16]);cJSON_AddNumberToObject(j,"orp_min",u16(stats+4));
+    cJSON_AddNumberToObject(j,"orp_max",u16(stats+2));cJSON_AddNumberToObject(j,"acid_inhibit_status",settings[2]);
+    cJSON_AddNumberToObject(j,"acid_inhibit_minutes",u16(settings));
+}
+esp_err_t viron_post(httpd_req_t *req,uint8_t own){
+    if(viron_busy()){httpd_resp_set_status(req,"409 Conflict");return httpd_resp_sendstr(req,"Read already running");}
+    char buf[256]={0};
+    if(req->content_len<=0||req->content_len>=sizeof(buf))return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"Invalid request size");
+    int off=0;while(off<req->content_len){int n=httpd_req_recv(req,buf+off,req->content_len-off);if(n<=0){mbedtls_platform_zeroize(buf,sizeof(buf));return ESP_FAIL;}off+=n;}
+    cJSON *j=cJSON_Parse(buf);mbedtls_platform_zeroize(buf,sizeof(buf));
+    if(!j)return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"Invalid JSON");
+    cJSON *action=cJSON_GetObjectItemCaseSensitive(j,"action");
+    esp_err_t rc=ESP_ERR_INVALID_ARG;
+    if(cJSON_IsString(action)&&!strcmp(action->valuestring,"save")){
+        cJSON *a=cJSON_GetObjectItemCaseSensitive(j,"address"),*t=cJSON_GetObjectItemCaseSensitive(j,"type"),*c=cJSON_GetObjectItemCaseSensitive(j,"code");
+        if(cJSON_IsString(a)&&cJSON_IsNumber(t)&&cJSON_IsString(c)){rc=save(a->valuestring,t->valueint,c->valuestring);mbedtls_platform_zeroize(c->valuestring,strlen(c->valuestring));}
+    }else if(cJSON_IsString(action)&&!strcmp(action->valuestring,"read"))rc=begin(own);
+    cJSON_Delete(j);
+    if(rc!=ESP_OK){httpd_resp_set_status(req,"400 Bad Request");return httpd_resp_sendstr(req,"Could not save/read; check device and access code");}
+    return httpd_resp_sendstr(req,"OK");
+}
