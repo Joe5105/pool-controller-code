@@ -1,4 +1,5 @@
 #include "web_handlers.h"
+#include "ble_manager.h"
 #include "config.h"
 #include "wifi_provisioning.h"
 #include "pool_state.h"
@@ -88,6 +89,7 @@ typedef enum {
     PAGE_HOME,
     PAGE_WIFI,
     PAGE_MQTT,
+    PAGE_BLE,
     PAGE_FIRMWARE,
     PAGE_DEVICE,
     PAGE_STATUS,
@@ -106,6 +108,7 @@ static const struct {
 } NAV_ITEMS[PAGE_COUNT] = {
     [PAGE_HOME]     = { NULL,          "/",                  "gauge",    "Dashboard" },
     [PAGE_WIFI]     = { "Settings",    "/wifi",              "wifi",     "WiFi" },
+    [PAGE_BLE]      = { NULL,          "/ble",               "wifi",     "Bluetooth" },
     [PAGE_MQTT]     = { NULL,          "/mqtt_config",       "mqtt",     "MQTT" },
     [PAGE_FIRMWARE] = { NULL,          "/update",            "download", "Firmware" },
     [PAGE_DEVICE]   = { NULL,          "/device",            "cpu",      "Device" },
@@ -2748,6 +2751,7 @@ esp_err_t web_handlers_register(httpd_handle_t server)
     httpd_register_uri_handler(server, &unknown_msgs_clear_uri);
     httpd_register_uri_handler(server, &unknown_msgs_view_uri);
     httpd_register_uri_handler(server, &log_view_uri);
+    ble_manager_register(server);
     web_log_register(server);                                 // /ws/log WebSocket
     httpd_register_uri_handler(server, &static_files_uri);  // /static/* wildcard
     httpd_register_uri_handler(server, &favicon_redirect_uri); // /favicon.ico -> /static/favicon.ico
