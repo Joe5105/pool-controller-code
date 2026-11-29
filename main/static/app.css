@@ -193,3 +193,5 @@ pre.log .lW { color: #efa94a; }
 pre.log .lD, pre.log .lV { color: #8b949e; }
 pre.log .lM { color: #8b949e; font-style: italic; }
 pre.json { font-size: 0.8rem; max-height: 75vh; overflow: auto; }
+
+.i-bluetooth { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3v18l6-6-12-6m6-6 6 6-12 6'/%3E%3C/svg%3E"); }
