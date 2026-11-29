@@ -27,6 +27,9 @@ typedef struct {uint8_t data[N][20];int64_t timestamp;} sample_t;
 static sample_t sample,work;
 static portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
 static bool busy,valid,success;
+static bool poll_enabled=true;
+static unsigned poll_seconds=30, failures;
+static int64_t next_poll_us;
 static const char *stage="Not configured";
 static int error;
 static uint16_t conn=BLE_HS_CONN_HANDLE_NONE,start,end,handle[N];
@@ -38,9 +41,15 @@ bool viron_busy(void){portENTER_CRITICAL(&lock);bool b=busy;portEXIT_CRITICAL(&l
 static void finish(void){
     mbedtls_platform_zeroize(key,sizeof(key));mbedtls_platform_zeroize(&work,sizeof(work));
     conn=BLE_HS_CONN_HANDLE_NONE;
-    portENTER_CRITICAL(&lock);busy=false;portEXIT_CRITICAL(&lock);
+    portENTER_CRITICAL(&lock);
+    if(success) failures=0; else if(failures<6) ++failures;
+    unsigned delay=poll_seconds;
+    if(failures){delay*=1U<<(failures>3?3:failures);if(delay>300)delay=300;}
+    next_poll_us=esp_timer_get_time()+(int64_t)delay*1000000;
+    busy=false;
+    portEXIT_CRITICAL(&lock);
 }
-void viron_reset(int reason){if(viron_busy()){status("Host reset",reason);finish();}}
+void viron_reset(int reason){if(viron_busy()){success=false;status("Host reset",reason);finish();}}
 static void failed(const char *s,int e){
     success=false;status(s,e);ESP_LOGW(TAG,"%s failed: %d",s,e);
     if(conn==BLE_HS_CONN_HANDLE_NONE){finish();return;}
@@ -52,8 +61,14 @@ void viron_init(void){
     if(nvs_open("viron_ble",NVS_READONLY,&h)==ESP_OK){
         size_t n=sizeof(cfg);
         if(nvs_get_blob(h,"cfg",&cfg,&n)!=ESP_OK||n!=sizeof(cfg)||cfg.version!=1||cfg.type>1||cfg.code[16]!=0)memset(&cfg,0,sizeof(cfg));
+        uint16_t saved;
+        if(nvs_get_u16(h,"poll",&saved)==ESP_OK){
+            unsigned interval=saved&0x7fff;
+            if(interval>=10&&interval<=300){poll_seconds=interval;poll_enabled=!(saved&0x8000);}
+        }
         nvs_close(h);
     }
+    next_poll_us=esp_timer_get_time()+10000000;
     if(configured())status("Ready",0);
 }
 static int hex(char c){if(c>='0'&&c<='9')return c-'0';if(c>='A'&&c<='F')return c-'A'+10;if(c>='a'&&c<='f')return c-'a'+10;return -1;}
@@ -67,7 +82,7 @@ static esp_err_t save(const char *address,int type,const char *code){
     }else memcpy(next.code,code,strlen(code));
     nvs_handle_t h;esp_err_t rc=nvs_open("viron_ble",NVS_READWRITE,&h);
     if(rc==ESP_OK){rc=nvs_set_blob(h,"cfg",&next,sizeof(next));if(rc==ESP_OK)rc=nvs_commit(h);nvs_close(h);}
-    if(rc==ESP_OK){portENTER_CRITICAL(&lock);cfg=next;valid=false;stage="Ready";error=0;portEXIT_CRITICAL(&lock);}
+    if(rc==ESP_OK){portENTER_CRITICAL(&lock);cfg=next;valid=false;failures=0;next_poll_us=esp_timer_get_time()+10000000;stage="Ready";error=0;portEXIT_CRITICAL(&lock);}
     mbedtls_platform_zeroize(&next,sizeof(next));return rc;
 }
 static int decrypt(uint8_t d[20]){
@@ -167,20 +182,62 @@ static esp_err_t begin(uint8_t own){
     if(rc){failed("Connection start",rc);return ESP_FAIL;}
     return ESP_OK;
 }
+void viron_poll(uint8_t own){
+    portENTER_CRITICAL(&lock);
+    bool due=configured()&&poll_enabled&&!busy&&esp_timer_get_time()>=next_poll_us;
+    portEXIT_CRITICAL(&lock);
+    if(due) (void)begin(own);
+}
+static esp_err_t poll_config(bool enabled,unsigned seconds){
+    if(seconds<10||seconds>300)return ESP_ERR_INVALID_ARG;
+    nvs_handle_t h;esp_err_t rc=nvs_open("viron_ble",NVS_READWRITE,&h);
+    if(rc==ESP_OK){rc=nvs_set_u16(h,"poll",(uint16_t)seconds|(enabled?0:0x8000));if(rc==ESP_OK)rc=nvs_commit(h);nvs_close(h);}
+    if(rc==ESP_OK){
+        portENTER_CRITICAL(&lock);
+        poll_enabled=enabled;poll_seconds=seconds;failures=0;next_poll_us=esp_timer_get_time()+5000000;
+        portEXIT_CRITICAL(&lock);
+    }
+    return rc;
+}
+static const char *info_text(uint8_t code){
+    switch(code){
+        case 0:return "No message";case 1:return "pH probe communication failure";
+        case 2:return "pH probe error";case 3:return "Clean/calibrate pH probe";
+        case 4:return "ORP probe communication failure";case 5:return "ORP probe error";
+        case 6:return "Clean/calibrate ORP probe";case 7:return "G4 communication failure";
+        case 8:return "No water flow";case 128:return "Clock fault";
+        case 129:return "ORP probe fitted, pH probe missing";case 130:return "AI pump speed";
+        case 131:return "Low salt";case 132:return "Unspecified warning";
+        default:return "Unknown message";
+    }
+}
+static const char *chlorine_text(uint8_t code){
+    static const char *const values[]={"No measurement","Very very low","Very low","Low","OK","High","Very high","Very very high"};
+    return code<sizeof(values)/sizeof(values[0])?values[code]:"Unknown";
+}
 static uint16_t u16(const uint8_t *p){return p[0]|((uint16_t)p[1]<<8);}
 static uint32_t u32(const uint8_t *p){return p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
 void viron_status(cJSON *root){
-    sample_t snap;bool v,b,conf;int err;const char *s;uint8_t addr[6],type;
-    portENTER_CRITICAL(&lock);snap=sample;v=valid;b=busy;conf=configured();err=error;s=stage;type=cfg.type;memcpy(addr,cfg.addr,6);portEXIT_CRITICAL(&lock);
+    sample_t snap;bool v,b,conf,enabled;unsigned interval,fail;int err;const char *s;uint8_t addr[6],type;
+    portENTER_CRITICAL(&lock);snap=sample;v=valid;b=busy;conf=configured();enabled=poll_enabled;interval=poll_seconds;fail=failures;err=error;s=stage;type=cfg.type;memcpy(addr,cfg.addr,6);portEXIT_CRITICAL(&lock);
     cJSON *j=cJSON_AddObjectToObject(root,"viron");if(!j)return;
     cJSON_AddBoolToObject(j,"configured",conf);cJSON_AddBoolToObject(j,"busy",b);cJSON_AddBoolToObject(j,"valid",v);
     cJSON_AddStringToObject(j,"stage",s);cJSON_AddNumberToObject(j,"error",err);
+    cJSON_AddBoolToObject(j,"poll_enabled",enabled);cJSON_AddNumberToObject(j,"poll_seconds",interval);
+    cJSON_AddNumberToObject(j,"consecutive_failures",fail);
+    unsigned stale_after=interval*3>90?interval*3:90;
+    cJSON_AddBoolToObject(j,"fresh",v&&(esp_timer_get_time()-snap.timestamp)<(int64_t)stale_after*1000000);
+    cJSON_AddNumberToObject(j,"stale_after",stale_after);
     if(conf){char mac[18];snprintf(mac,sizeof(mac),"%02X:%02X:%02X:%02X:%02X:%02X",addr[5],addr[4],addr[3],addr[2],addr[1],addr[0]);cJSON_AddStringToObject(j,"address",mac);cJSON_AddNumberToObject(j,"address_type",type);}
     if(!v)return;
     const uint8_t *st=snap.data[STATE],*stats=snap.data[STATS],*settings=snap.data[SETTINGS],*setup=snap.data[SETUP];
     cJSON_AddNumberToObject(j,"age_seconds",(esp_timer_get_time()-snap.timestamp)/1000000);
+    cJSON_AddNumberToObject(j,"sample_id",(double)snap.timestamp);
     cJSON_AddNumberToObject(j,"ph",st[6]/10.0);cJSON_AddNumberToObject(j,"ph_target",setup[1]/10.0);
     cJSON_AddNumberToObject(j,"chlorine_status",st[7]);cJSON_AddNumberToObject(j,"info_message",st[3]);
+    cJSON_AddStringToObject(j,"info_text",info_text(st[3]));
+    cJSON_AddStringToObject(j,"chlorine_text",chlorine_text(st[7]));
+    cJSON_AddStringToObject(j,"acid_inhibit_text",settings[2]==0?"Not inhibited":settings[2]==1?"Inhibited indefinitely":"Inhibited for a period");
     cJSON_AddBoolToObject(j,"low_salt",st[3]==131);cJSON_AddBoolToObject(j,"cell_running",st[5]&32);
     cJSON_AddBoolToObject(j,"chemistry_valid",st[5]&2);cJSON_AddBoolToObject(j,"chemistry_current",st[5]&1);
     cJSON_AddBoolToObject(j,"pump_running",st[5]&16);cJSON_AddNumberToObject(j,"cell_hours",u32(stats+8));
@@ -201,6 +258,10 @@ esp_err_t viron_post(httpd_req_t *req,uint8_t own){
     if(cJSON_IsString(action)&&!strcmp(action->valuestring,"save")){
         cJSON *a=cJSON_GetObjectItemCaseSensitive(j,"address"),*t=cJSON_GetObjectItemCaseSensitive(j,"type"),*c=cJSON_GetObjectItemCaseSensitive(j,"code");
         if(cJSON_IsString(a)&&cJSON_IsNumber(t)&&cJSON_IsString(c)){rc=save(a->valuestring,t->valueint,c->valuestring);mbedtls_platform_zeroize(c->valuestring,strlen(c->valuestring));}
+    }else if(cJSON_IsString(action)&&!strcmp(action->valuestring,"poll")){
+        cJSON *enabled=cJSON_GetObjectItemCaseSensitive(j,"enabled"),*seconds=cJSON_GetObjectItemCaseSensitive(j,"seconds");
+        if(cJSON_IsBool(enabled)&&cJSON_IsNumber(seconds)&&seconds->valueint>=10&&seconds->valueint<=300)
+            rc=poll_config(cJSON_IsTrue(enabled),(unsigned)seconds->valueint);
     }else if(cJSON_IsString(action)&&!strcmp(action->valuestring,"read"))rc=begin(own);
     cJSON_Delete(j);
     if(rc!=ESP_OK){httpd_resp_set_status(req,"400 Bad Request");return httpd_resp_sendstr(req,"Could not save/read; check device and access code");}

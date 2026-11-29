@@ -43,6 +43,9 @@ static int64_t s_offline_since_us = 0;
 static bool s_external_antenna = true;
 static int64_t s_last_antenna_switch_us = 0;
 static unsigned s_antenna_fallback_count = 0;
+
+bool wifi_antenna_external(void) { return __atomic_load_n(&s_external_antenna, __ATOMIC_RELAXED); }
+unsigned wifi_antenna_fallback_count(void) { return __atomic_load_n(&s_antenna_fallback_count, __ATOMIC_RELAXED); }
 static TimerHandle_t s_wifi_retry_timer = NULL;
 static char s_device_ip_address[16] = {0};
 static char s_mdns_hostname[64] = {0};
@@ -162,9 +165,9 @@ static void antenna_maybe_fallback(void)
         return;
     }
 
-    s_external_antenna = external;
+    __atomic_store_n(&s_external_antenna, external, __ATOMIC_RELAXED);
     s_last_antenna_switch_us = now;
-    ++s_antenna_fallback_count;
+    __atomic_add_fetch(&s_antenna_fallback_count, 1, __ATOMIC_RELAXED);
     ESP_LOGW(TAG, "WiFi antenna fallback #%u: %s (GPIO7=%d)",
              s_antenna_fallback_count, external ? "external" : "internal",
              external ? 1 : 0);

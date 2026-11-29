@@ -84,4 +84,7 @@ bool wifi_wait_for_connection(uint32_t timeout_ms);
  */
 esp_err_t wifi_register_http_server(httpd_handle_t server);
 
+bool wifi_antenna_external(void);
+unsigned wifi_antenna_fallback_count(void);
+
 #endif // WIFI_PROVISIONING_H

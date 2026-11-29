@@ -1,4 +1,5 @@
 #include "mqtt_discovery.h"
+#include "viron_ble.h"
 #include "config.h"
 #include "mqtt_poolclient.h"
 #include "message_decoder.h"
@@ -2222,4 +2223,107 @@ void mqtt_publish_discovery(void)
     // chlorinator or variable-speed pump never create the HA entities.
 
     ESP_LOGI(TAG, "Discovery messages published");
+}
+
+
+typedef struct {const char *key,*name,*unit,*cls;bool binary;} viron_entity_t;
+static const viron_entity_t viron_entities[]={
+    {"cell_running","BLE Cell running",NULL,"running",true},
+    {"pump_running","BLE Pump running",NULL,"running",true},
+    {"chemistry_valid","BLE Chemistry valid",NULL,NULL,true},
+    {"chemistry_current","BLE Chemistry current",NULL,NULL,true},
+    {"low_salt","BLE Low salt warning",NULL,"problem",true},
+    {"info_text","BLE Chlorinator message",NULL,NULL,false},
+    {"chlorine_text","BLE Chlorine status",NULL,NULL,false},
+    {"ph","BLE pH",NULL,"ph",false},
+    {"ph_target","BLE pH target",NULL,"ph",false},
+    {"cell_hours","BLE Cell operating hours","h","duration",false},
+    {"low_salt_hours","BLE Low salt operating hours","h","duration",false},
+    {"reversals","BLE Cell reversals",NULL,NULL,false},
+    {"previous_day_cell_load","BLE Previous day cell load (raw)",NULL,NULL,false},
+    {"orp_min","BLE Minimum ORP","mV","voltage",false},
+    {"orp_max","BLE Maximum ORP","mV","voltage",false},
+    {"acid_inhibit_text","BLE Acid dosing inhibit",NULL,NULL,false},
+    {"acid_inhibit_minutes","BLE Acid inhibit remaining","min","duration",false},
+};
+static bool discover_viron(const char *id,const char *state,const char *availability,unsigned expire){
+    char suffix[DEVICE_MAC_SUFFIX_LEN];device_get_mac_suffix(suffix,sizeof(suffix));
+    char bridge[96];snprintf(bridge,sizeof(bridge),"pool/%s/availability",id);
+    for(unsigned i=0;i<sizeof(viron_entities)/sizeof(viron_entities[0]);i++){
+        const viron_entity_t *e=&viron_entities[i];
+        const char *component=e->binary?"binary_sensor":"sensor";
+        char uid[80],topic[192],tpl[160];
+        snprintf(uid,sizeof(uid),DISCOVERY_ID_PREFIX "_%s_ble_viron_%s",suffix,e->key);
+        snprintf(topic,sizeof(topic),"homeassistant/%s/%s/%s/config",component,id,uid);
+        cJSON *root=cJSON_CreateObject();if(!root)return false;
+        cJSON_AddStringToObject(root,"name",e->name);
+        cJSON_AddStringToObject(root,"state_topic",state);
+        if(e->binary){
+            snprintf(tpl,sizeof(tpl),"{{ 'ON' if value_json.%s else 'OFF' }}",e->key);
+        }else{
+            snprintf(tpl,sizeof(tpl),"{{ value_json.%s }}",e->key);
+        }
+        cJSON_AddStringToObject(root,"value_template",tpl);
+        if(e->unit)cJSON_AddStringToObject(root,"unit_of_measurement",e->unit);
+        if(e->cls)cJSON_AddStringToObject(root,"device_class",e->cls);
+        cJSON_AddNumberToObject(root,"expire_after",expire);
+        add_entity_ids(root,component,suffix,uid,"ble_viron_%s",e->key);
+        cJSON *av=cJSON_AddArrayToObject(root,"availability");
+        if(!av){cJSON_Delete(root);return false;}
+        cJSON *a=cJSON_CreateObject(),*b=cJSON_CreateObject();
+        if(!a||!b){cJSON_Delete(a);cJSON_Delete(b);cJSON_Delete(root);return false;}
+        cJSON_AddStringToObject(a,"topic",bridge);cJSON_AddItemToArray(av,a);
+        cJSON_AddStringToObject(b,"topic",availability);cJSON_AddItemToArray(av,b);
+        cJSON_AddStringToObject(root,"availability_mode","all");
+        cJSON_AddItemToObject(root,"device",build_device_cjson(id,suffix));
+        char *json=cJSON_PrintUnformatted(root);cJSON_Delete(root);
+        if(!json)return false;
+        esp_err_t rc=mqtt_publish(topic,json,1,true);cJSON_free(json);
+        if(rc!=ESP_OK)return false;
+    }
+    return true;
+}
+void mqtt_publish_viron_ble(void){
+    static bool discovered, online;
+    static unsigned last_expire, retry;
+    static double last_sample;
+    if(!mqtt_client_is_connected()){discovered=false;online=false;last_sample=0;return;}
+    cJSON *root=cJSON_CreateObject();if(!root)return;
+    viron_status(root);
+    cJSON *j=cJSON_GetObjectItem(root,"viron");
+    if(!cJSON_IsTrue(cJSON_GetObjectItem(j,"configured"))){cJSON_Delete(root);return;}
+    unsigned expire=(unsigned)cJSON_GetObjectItem(j,"stale_after")->valueint;
+    char id[32],state[96],av[96];mqtt_get_device_id(id,sizeof(id));
+    snprintf(state,sizeof(state),"pool/%s/ble/viron/state",id);
+    snprintf(av,sizeof(av),"pool/%s/ble/viron/availability",id);
+    bool fresh=cJSON_IsTrue(cJSON_GetObjectItem(j,"fresh"));
+    if(!discovered||last_expire!=expire){
+        if(retry){--retry;cJSON_Delete(root);return;}
+        // Clear stale retained availability before registering the entities.
+        if(mqtt_publish(av,"offline",1,true)!=ESP_OK){retry=5;cJSON_Delete(root);return;}
+        online=false;last_sample=0;
+        if(!discover_viron(id,state,av,expire)){discovered=false;retry=5;cJSON_Delete(root);return;}
+        discovered=true;last_expire=expire;
+    }
+    double seq=cJSON_GetNumberValue(cJSON_GetObjectItem(j,"sample_id"));
+    if(fresh&&seq!=last_sample){
+        // State is not retained: a reboot cannot resurrect old readings.
+        // Strip configuration address and diagnostic fields before publication.
+        cJSON *out=cJSON_CreateObject();if(!out){cJSON_Delete(root);return;}
+        for(unsigned i=0;i<sizeof(viron_entities)/sizeof(viron_entities[0]);i++){
+            const char *k=viron_entities[i].key;
+            cJSON *value=cJSON_GetObjectItem(j,k);
+            if(value)cJSON_AddItemToObject(out,k,cJSON_Duplicate(value,true));
+        }
+        char *json=cJSON_PrintUnformatted(out);cJSON_Delete(out);
+        if(json){
+            if(mqtt_publish(state,json,1,false)==ESP_OK){
+                last_sample=seq;
+                if(!online&&mqtt_publish(av,"online",1,true)==ESP_OK)online=true;
+            }
+            cJSON_free(json);
+        }
+    }
+    if(!fresh&&online&&mqtt_publish(av,"offline",1,true)==ESP_OK)online=false;
+    cJSON_Delete(root);
 }

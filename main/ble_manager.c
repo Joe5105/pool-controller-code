@@ -6,6 +6,9 @@
 #include <stdio.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "mqtt_discovery.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_heap_caps.h"
@@ -33,6 +36,32 @@ static unsigned s_count;
 static bool s_ready, s_scanning;
 static int s_error;
 static uint8_t s_own_addr_type;
+static SemaphoreHandle_t s_op_mutex;
+
+static void poll_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        if (xSemaphoreTake(s_op_mutex, 0) == pdTRUE) {
+            portENTER_CRITICAL(&s_lock);
+            bool ready=s_ready&&!s_scanning;
+            uint8_t own=s_own_addr_type;
+            portEXIT_CRITICAL(&s_lock);
+            if(ready&&!wifi_is_provisioning_active()) viron_poll(own);
+            xSemaphoreGive(s_op_mutex);
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+static void mqtt_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        mqtt_publish_viron_ble();
+        vTaskDelay(pdMS_TO_TICKS(2000));
+    }
+}
 
 static int gap_event(struct ble_gap_event *event, void *arg)
 {
@@ -120,6 +149,8 @@ static void host_task(void *arg)
 
 void ble_manager_init(void)
 {
+    s_op_mutex=xSemaphoreCreateMutex();
+    if(!s_op_mutex){ESP_LOGW(TAG,"BLE operation mutex unavailable");return;}
     uint32_t before = esp_get_free_heap_size();
     esp_err_t err = nimble_port_init();
     if (err != ESP_OK) {
@@ -132,11 +163,13 @@ void ble_manager_init(void)
     ble_hs_cfg.reset_cb = on_reset;
     ble_hs_cfg.sync_cb = on_sync;
     nimble_port_freertos_init(host_task);
+    if(xTaskCreate(poll_task,"viron_poll",3072,NULL,2,NULL)!=pdPASS) ESP_LOGW(TAG,"Automatic BLE polling unavailable");
+    if(xTaskCreate(mqtt_task,"viron_mqtt",4096,NULL,2,NULL)!=pdPASS) ESP_LOGW(TAG,"BLE MQTT task unavailable");
     ESP_LOGI(TAG, "BLE initialized; free heap before=%lu after=%lu",
              (unsigned long)before, (unsigned long)esp_get_free_heap_size());
 }
 
-static esp_err_t scan_post(httpd_req_t *req)
+static esp_err_t scan_post_inner(httpd_req_t *req)
 {
     if (wifi_is_provisioning_active() || !wifi_is_connected()) {
         httpd_resp_set_status(req, "503 Service Unavailable");
@@ -208,6 +241,8 @@ static esp_err_t status_get(httpd_req_t *req)
         cJSON_AddStringToObject(obj, "name", d->name);
         cJSON_AddNumberToObject(obj, "rssi", d->rssi);
     }
+    cJSON_AddStringToObject(root,"antenna",wifi_antenna_external()?"External":"Internal");
+    cJSON_AddNumberToObject(root,"antenna_fallbacks",wifi_antenna_fallback_count());
     viron_status(root);
     char *json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -219,7 +254,7 @@ static esp_err_t status_get(httpd_req_t *req)
     return rc;
 }
 
-static esp_err_t viron_handler(httpd_req_t *req)
+static esp_err_t viron_handler_inner(httpd_req_t *req)
 {
     portENTER_CRITICAL(&s_lock);
     bool ready = s_ready && !s_scanning;
@@ -231,6 +266,19 @@ static esp_err_t viron_handler(httpd_req_t *req)
     }
     return viron_post(req, own);
 }
+
+static esp_err_t serialized(httpd_req_t *req, esp_err_t (*handler)(httpd_req_t *))
+{
+    if(!s_op_mutex||xSemaphoreTake(s_op_mutex,0)!=pdTRUE){
+        httpd_resp_set_status(req,"503 Service Unavailable");
+        return httpd_resp_sendstr(req,"BLE operation busy; retry");
+    }
+    esp_err_t rc=handler(req);
+    xSemaphoreGive(s_op_mutex);
+    return rc;
+}
+static esp_err_t scan_post(httpd_req_t *req){return serialized(req,scan_post_inner);}
+static esp_err_t viron_handler(httpd_req_t *req){return serialized(req,viron_handler_inner);}
 
 void ble_manager_register(httpd_handle_t server)
 {

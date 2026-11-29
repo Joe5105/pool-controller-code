@@ -119,4 +119,6 @@ void mqtt_publish_service_mode_discovery_single(void);
 // channel's), for a pump that only ever broadcasts speed-only telemetry.
 void mqtt_publish_pump_discovery_single(bool include_power_sensors);
 
+void mqtt_publish_viron_ble(void);
+
 #endif // MQTT_DISCOVERY_H
