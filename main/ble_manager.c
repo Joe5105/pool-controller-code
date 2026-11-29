@@ -137,8 +137,8 @@ void ble_manager_init(void)
 static esp_err_t scan_post(httpd_req_t *req)
 {
     if (wifi_is_provisioning_active() || !wifi_is_connected()) {
-        return httpd_resp_send_err(req, HTTPD_503_SERVICE_UNAVAILABLE,
-                                   "Connect to normal Wi-Fi before scanning");
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        return httpd_resp_sendstr(req, "Connect to normal Wi-Fi before scanning");
     }
     portENTER_CRITICAL(&s_lock);
     bool available = s_ready && !s_scanning;
@@ -150,8 +150,8 @@ static esp_err_t scan_post(httpd_req_t *req)
     }
     portEXIT_CRITICAL(&s_lock);
     if (!available) {
-        return httpd_resp_send_err(req, HTTPD_503_SERVICE_UNAVAILABLE,
-                                   "BLE not ready or scan already running");
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        return httpd_resp_sendstr(req, "BLE not ready or scan already running");
     }
     // Active scan to obtain names from scan responses; 30% duty cycle.
     struct ble_gap_disc_params params = {
@@ -163,7 +163,8 @@ static esp_err_t scan_post(httpd_req_t *req)
         s_scanning = false;
         s_error = rc;
         portEXIT_CRITICAL(&s_lock);
-        return httpd_resp_send_err(req, HTTPD_503_SERVICE_UNAVAILABLE, "BLE scan could not start");
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        return httpd_resp_sendstr(req, "BLE scan could not start");
     }
     return httpd_resp_sendstr(req, "BLE scan started");
 }
