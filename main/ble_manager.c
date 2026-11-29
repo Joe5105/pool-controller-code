@@ -1,0 +1,253 @@
+#include "ble_manager.h"
+#include "wifi_provisioning.h"
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "esp_log.h"
+#include "esp_system.h"
+#include "esp_heap_caps.h"
+#include "cJSON.h"
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "host/ble_hs.h"
+#include "host/ble_gap.h"
+#include "host/ble_hs_adv.h"
+
+#define MAX_DEVICES 24
+#define SCAN_MS 10000
+static const char *TAG = "POOL_BLE";
+
+typedef struct {
+    uint8_t addr[6];
+    uint8_t type;
+    int8_t rssi;
+    char name[32];
+} found_device_t;
+
+static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+static found_device_t s_devices[MAX_DEVICES];
+static unsigned s_count;
+static bool s_ready, s_scanning;
+static int s_error;
+static uint8_t s_own_addr_type;
+
+static int gap_event(struct ble_gap_event *event, void *arg)
+{
+    (void)arg;
+    if (event->type == BLE_GAP_EVENT_DISC_COMPLETE) {
+        portENTER_CRITICAL(&s_lock);
+        s_scanning = false;
+        s_error = event->disc_complete.reason;
+        unsigned count = s_count;
+        portEXIT_CRITICAL(&s_lock);
+        ESP_LOGI(TAG, "BLE scan finished: %u devices retained", count);
+        return 0;
+    }
+    if (event->type != BLE_GAP_EVENT_DISC) return 0;
+
+    const struct ble_gap_disc_desc *d = &event->disc;
+    struct ble_hs_adv_fields fields = {0};
+    char name[32] = {0};
+    if (ble_hs_adv_parse_fields(&fields, d->data, d->length_data) == 0 && fields.name) {
+        size_t n = fields.name_len < sizeof(name)-1 ? fields.name_len : sizeof(name)-1;
+        for (size_t i = 0; i < n; ++i) {
+            uint8_t ch = fields.name[i];
+            name[i] = ch >= 32 && ch < 127 ? (char)ch : '?';
+        }
+    }
+
+    portENTER_CRITICAL(&s_lock);
+    unsigned i;
+    for (i = 0; i < s_count; ++i) {
+        if (s_devices[i].type == d->addr.type &&
+            memcmp(s_devices[i].addr, d->addr.val, 6) == 0) break;
+    }
+    if (i == s_count) {
+        if (s_count < MAX_DEVICES) {
+            ++s_count;
+        } else {
+            unsigned weakest = 0;
+            for (unsigned j = 1; j < s_count; ++j)
+                if (s_devices[j].rssi < s_devices[weakest].rssi) weakest = j;
+            if (d->rssi <= s_devices[weakest].rssi) {
+                portEXIT_CRITICAL(&s_lock);
+                return 0;
+            }
+            i = weakest;
+        }
+        memset(&s_devices[i], 0, sizeof(s_devices[i]));
+        memcpy(s_devices[i].addr, d->addr.val, 6);
+        s_devices[i].type = d->addr.type;
+    }
+    s_devices[i].rssi = d->rssi;
+    if (name[0]) memcpy(s_devices[i].name, name, sizeof(name));
+    portEXIT_CRITICAL(&s_lock);
+    return 0;
+}
+
+static void on_reset(int reason)
+{
+    portENTER_CRITICAL(&s_lock);
+    s_ready = false;
+    s_scanning = false;
+    s_error = reason;
+    portEXIT_CRITICAL(&s_lock);
+    ESP_LOGW(TAG, "BLE host reset: %d", reason);
+}
+
+static void on_sync(void)
+{
+    uint8_t own_type = 0;
+    int rc = ble_hs_id_infer_auto(0, &own_type);
+    portENTER_CRITICAL(&s_lock);
+    s_own_addr_type = own_type;
+    s_ready = rc == 0;
+    s_error = rc;
+    portEXIT_CRITICAL(&s_lock);
+    ESP_LOGI(TAG, "BLE host sync: %d", rc);
+}
+
+static void host_task(void *arg)
+{
+    (void)arg;
+    nimble_port_run();
+    nimble_port_freertos_deinit();
+}
+
+void ble_manager_init(void)
+{
+    uint32_t before = esp_get_free_heap_size();
+    esp_err_t err = nimble_port_init();
+    if (err != ESP_OK) {
+        portENTER_CRITICAL(&s_lock);
+        s_error = err;
+        portEXIT_CRITICAL(&s_lock);
+        ESP_LOGW(TAG, "BLE unavailable: %s; bus stays running", esp_err_to_name(err));
+        return;
+    }
+    ble_hs_cfg.reset_cb = on_reset;
+    ble_hs_cfg.sync_cb = on_sync;
+    nimble_port_freertos_init(host_task);
+    ESP_LOGI(TAG, "BLE initialized; free heap before=%lu after=%lu",
+             (unsigned long)before, (unsigned long)esp_get_free_heap_size());
+}
+
+static esp_err_t scan_post(httpd_req_t *req)
+{
+    if (wifi_is_provisioning_active() || !wifi_is_connected()) {
+        return httpd_resp_send_err(req, HTTPD_503_SERVICE_UNAVAILABLE,
+                                   "Connect to normal Wi-Fi before scanning");
+    }
+    portENTER_CRITICAL(&s_lock);
+    bool available = s_ready && !s_scanning;
+    uint8_t own_type = s_own_addr_type;
+    if (available) {
+        s_count = 0;
+        s_scanning = true;
+        s_error = 0;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    if (!available) {
+        return httpd_resp_send_err(req, HTTPD_503_SERVICE_UNAVAILABLE,
+                                   "BLE not ready or scan already running");
+    }
+    // Active scan to obtain names from scan responses; 30% duty cycle.
+    struct ble_gap_disc_params params = {
+        .itvl = 160, .window = 48, .passive = 0, .filter_duplicates = 1,
+    };
+    int rc = ble_gap_disc(own_type, SCAN_MS, &params, gap_event, NULL);
+    if (rc != 0) {
+        portENTER_CRITICAL(&s_lock);
+        s_scanning = false;
+        s_error = rc;
+        portEXIT_CRITICAL(&s_lock);
+        return httpd_resp_send_err(req, HTTPD_503_SERVICE_UNAVAILABLE, "BLE scan could not start");
+    }
+    return httpd_resp_sendstr(req, "BLE scan started");
+}
+
+static esp_err_t status_get(httpd_req_t *req)
+{
+    found_device_t snapshot[MAX_DEVICES];
+    portENTER_CRITICAL(&s_lock);
+    unsigned count = s_count;
+    bool ready = s_ready, scanning = s_scanning;
+    int error = s_error;
+    memcpy(snapshot, s_devices, count * sizeof(snapshot[0]));
+    portEXIT_CRITICAL(&s_lock);
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return ESP_ERR_NO_MEM;
+    cJSON_AddBoolToObject(root, "ready", ready);
+    cJSON_AddBoolToObject(root, "scanning", scanning);
+    cJSON_AddNumberToObject(root, "last_error", error);
+    cJSON_AddNumberToObject(root, "free_heap", esp_get_free_heap_size());
+    cJSON_AddNumberToObject(root, "min_free_heap", esp_get_minimum_free_heap_size());
+    cJSON_AddNumberToObject(root, "largest_free_block",
+                           heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    cJSON *devices = cJSON_AddArrayToObject(root, "devices");
+    if (!devices) {
+        cJSON_Delete(root);
+        return ESP_ERR_NO_MEM;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        found_device_t *d = &snapshot[i];
+        char mac[18];
+        snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 d->addr[5], d->addr[4], d->addr[3], d->addr[2], d->addr[1], d->addr[0]);
+        cJSON *obj = cJSON_CreateObject();
+        if (!obj) break;
+        cJSON_AddItemToArray(devices, obj);
+        cJSON_AddStringToObject(obj, "address", mac);
+        cJSON_AddNumberToObject(obj, "address_type", d->type);
+        cJSON_AddStringToObject(obj, "name", d->name);
+        cJSON_AddNumberToObject(obj, "rssi", d->rssi);
+    }
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!json) return ESP_ERR_NO_MEM;
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t rc = httpd_resp_sendstr(req, json);
+    cJSON_free(json);
+    return rc;
+}
+
+static esp_err_t page_get(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    return httpd_resp_sendstr(req,
+        "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Pool Bluetooth</title></head><body><p><a href='/'>Pool controller</a></p>"
+        "<h1>Bluetooth discovery</h1><p>Experimental; no device connections or commands.</p>"
+        "<button id='scan'>Scan for 10 seconds</button><p id='info'></p>"
+        "<pre id='devices' style='white-space:pre-wrap'></pre>"
+        "<script>const b=document.getElementById('scan'),i=document.getElementById('info'),"
+        "d=document.getElementById('devices');"
+        "async function refresh(){try{const r=await fetch('/ble/status',{cache:'no-store'});"
+        "if(!r.ok)throw Error(r.status);const s=await r.json();"
+        "b.disabled=!s.ready||s.scanning;"
+        "i.textContent=(s.ready?'Ready':'Not ready')+(s.scanning?' - scanning':'')"
+        "+' | Error: '+s.last_error+' | Heap: '+s.free_heap+' B (min '+s.min_free_heap+' B)';"
+        "d.textContent=s.devices.sort((a,b)=>b.rssi-a.rssi).map(x=>"
+        "(x.name||'(unnamed)')+'  '+x.address+'  type '+x.address_type+'  '+x.rssi+' dBm').join('\\n');"
+        "}catch(e){i.textContent='Status unavailable';b.disabled=true;}}"
+        "b.onclick=async()=>{b.disabled=true;try{const r=await fetch('/ble/scan',{method:'POST'});"
+        "if(!r.ok)alert(await r.text());}catch(e){alert('Scan request failed');}await refresh();};"
+        "refresh();setInterval(refresh,2000);</script></body></html>");
+}
+
+void ble_manager_register(httpd_handle_t server)
+{
+    static const httpd_uri_t endpoints[] = {
+        {.uri="/ble", .method=HTTP_GET, .handler=page_get},
+        {.uri="/ble/status", .method=HTTP_GET, .handler=status_get},
+        {.uri="/ble/scan", .method=HTTP_POST, .handler=scan_post},
+    };
+    for (unsigned i = 0; i < sizeof(endpoints)/sizeof(endpoints[0]); ++i) {
+        esp_err_t rc = httpd_register_uri_handler(server, &endpoints[i]);
+        if (rc != ESP_OK) ESP_LOGW(TAG, "BLE endpoint %s: %s", endpoints[i].uri, esp_err_to_name(rc));
+    }
+}
