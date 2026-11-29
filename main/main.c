@@ -29,6 +29,7 @@
 #include "channel_energy.h"
 #include "unknown_buffer.h"
 #include "heap_monitor.h"
+#include "ble_manager.h"
 #include "firmware_update.h"
 #include "usage_report.h"
 
@@ -296,6 +297,9 @@ void app_main(void)
     // Periodically log heap stats so a slow leak or fragmentation trend is
     // visible in the log history before it can exhaust memory and crash.
     heap_monitor_start();
+
+    // Initialize BLE after the bus bridge; discovery is explicitly requested.
+    ble_manager_init();
 
     confirm_ota_image_when_stable();
 }
