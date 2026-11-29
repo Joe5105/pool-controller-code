@@ -108,7 +108,7 @@ static const struct {
 } NAV_ITEMS[PAGE_COUNT] = {
     [PAGE_HOME]     = { NULL,          "/",                  "gauge",    "Dashboard" },
     [PAGE_WIFI]     = { "Settings",    "/wifi",              "wifi",     "WiFi" },
-    [PAGE_BLE]      = { NULL,          "/ble",               "wifi",     "Bluetooth" },
+    [PAGE_BLE]      = { NULL,          "/ble",               "bluetooth","Bluetooth" },
     [PAGE_MQTT]     = { NULL,          "/mqtt_config",       "mqtt",     "MQTT" },
     [PAGE_FIRMWARE] = { NULL,          "/update",            "download", "Firmware" },
     [PAGE_DEVICE]   = { NULL,          "/device",            "cpu",      "Device" },
@@ -2439,6 +2439,74 @@ static esp_err_t log_view_handler(httpd_req_t *req)
 // URI Handlers
 // ======================================================
 
+static const char BLE_PAGE[] =
+    "<div class='page-head'><h1>Bluetooth</h1></div>"
+    "<p class='lead'>Local discovery and read-only Viron chlorinator access.</p>"
+    "<div class='cards wide'>"
+    "<section class='card'><h2><i class='i i-bluetooth' aria-hidden='true'></i>Discovery</h2>"
+    "<dl class='kv'><dt>Bluetooth</dt><dd id='bleState'>Loading...</dd>"
+    "<dt>Free heap</dt><dd id='bleHeap'>&mdash;</dd>"
+    "<dt>Minimum heap</dt><dd id='bleMin'>&mdash;</dd>"
+    "<dt>Largest block</dt><dd id='bleBlock'>&mdash;</dd></dl>"
+    "<div class='toolbar' style='margin-top:1rem'><button id='bleScan' disabled>Scan for 10 seconds</button></div>"
+    "<div class='table-wrap fit'><table><thead><tr><th>Device</th><th>RSSI</th><th></th></tr></thead>"
+    "<tbody id='bleDevices'><tr><td colspan='3'>Awaiting scan</td></tr></tbody></table></div></section>"
+    "<section class='card'><h2><i class='i i-droplet' aria-hidden='true'></i>Astral Viron</h2>"
+    "<form id='vironForm'><div data-field><label for='vironAddress'>Bluetooth address</label>"
+    "<input id='vironAddress' maxlength='17' placeholder='AA:BB:CC:DD:EE:FF' required></div>"
+    "<div data-field><label for='vironType'>Address type</label><select id='vironType'>"
+    "<option value='0'>Public</option><option value='1'>Random</option></select></div>"
+    "<div data-field><label for='vironCode'>Bluetooth access code</label>"
+    "<input type='password' id='vironCode' maxlength='16' autocomplete='new-password' placeholder='Enter code from chlorinator'>"
+    "<small>Leave blank to retain the saved code for the same device. Stored locally; use a trusted LAN.</small></div>"
+    "<div class='toolbar'><button id='vironSave' type='submit' disabled>Save</button>"
+    "<button type='button' class='outline' id='vironRead' disabled>Read now</button></div></form>"
+    "<p id='vironStage' class='muted'>Not configured</p><dl id='vironData' class='kv'></dl></section>"
+    "</div><div role='alert' id='bleNotice' hidden></div>"
+    "<script>(function(){const el=id=>document.getElementById(id);let loaded=false,pending=false,lastDevices='';"
+    "const scan=el('bleScan'),save=el('vironSave'),read=el('vironRead'),addr=el('vironAddress'),typ=el('vironType'),code=el('vironCode');"
+    "function msg(t,e){showAlert(el('bleNotice'),t,e?'danger':'success');}"
+    "function cell(tr,t){const td=document.createElement('td');td.textContent=t;tr.appendChild(td);return td;}"
+    "function devices(list){const sig=JSON.stringify(list);if(sig===lastDevices)return;lastDevices=sig;"
+    "const body=el('bleDevices');body.replaceChildren();"
+    "if(!list.length){const tr=body.insertRow();cell(tr,'No devices found').colSpan=3;return;}"
+    "for(const d of list.sort((a,b)=>b.rssi-a.rssi)){const tr=body.insertRow(),td=cell(tr,d.name||'(unnamed)');"
+    "const sub=document.createElement('small');sub.className='muted mono';sub.style.display='block';sub.textContent=d.address;td.appendChild(sub);"
+    "cell(tr,d.rssi+' dBm');const btn=document.createElement('button');btn.type='button';btn.className='outline';btn.textContent='Select';"
+    "btn.onclick=()=>{addr.value=d.address;typ.value=String(d.address_type);code.value='';code.focus();};cell(tr,'').appendChild(btn);}}"
+    "function reading(v){const d=el('vironData');d.replaceChildren();if(!v.valid)return;"
+    "const yes=x=>x?'Yes':'No';const rows=[['Sample age',v.age_seconds+' s'],['pH',v.ph],['pH target',v.ph_target],"
+    "['Cell running',yes(v.cell_running)],['Pump running',yes(v.pump_running)],['Chemistry valid',yes(v.chemistry_valid)],"
+    "['Chemistry current',yes(v.chemistry_current)],['Low salt warning',yes(v.low_salt)],['Info code',v.info_message],"
+    "['Chlorine status code',v.chlorine_status],['Cell hours',v.cell_hours],['Low salt cell hours',v.low_salt_hours],"
+    "['Cell reversals',v.reversals],['Previous day cell load',v.previous_day_cell_load],['ORP minimum',v.orp_min+' mV'],"
+    "['ORP maximum',v.orp_max+' mV'],['Acid inhibit status',v.acid_inhibit_status],['Acid inhibit time',v.acid_inhibit_minutes+' min']];"
+    "for(const [k,val] of rows){const a=document.createElement('dt'),b=document.createElement('dd');a.textContent=k;b.textContent=val;d.append(a,b);}}"
+    "async function refresh(){try{const r=await fetch('/ble/status',{cache:'no-store'});if(!r.ok)throw Error(r.status);"
+    "const s=await r.json(),v=s.viron||{};const busy=pending||s.scanning||v.busy||!s.ready;"
+    "scan.disabled=save.disabled=busy;read.disabled=busy||!v.configured;"
+    "el('bleState').textContent=s.scanning?'Scanning...':s.ready?'Ready':'Not ready';"
+    "el('bleHeap').textContent=s.free_heap+' B';el('bleMin').textContent=s.min_free_heap+' B';el('bleBlock').textContent=s.largest_free_block+' B';"
+    "if(!loaded){if(v.configured){addr.value=v.address;typ.value=String(v.address_type);}loaded=true;}"
+    "el('vironStage').textContent=(v.stage||'Not configured')+(v.error?' (error '+v.error+')':'');devices(s.devices||[]);reading(v);"
+    "}catch(e){el('bleState').textContent='Unavailable';scan.disabled=save.disabled=read.disabled=true;}}"
+    "async function post(url,body){if(pending)return;pending=true;scan.disabled=save.disabled=read.disabled=true;"
+    "try{const opt={method:'POST'};if(body){opt.headers={'Content-Type':'application/json'};opt.body=JSON.stringify(body);}"
+    "const r=await fetch(url,opt);if(!r.ok)throw Error(await r.text());msg(await r.text()||'Request accepted',false);"
+    "if(body&&body.action==='save')code.value='';}catch(e){msg(e.message,true);}finally{pending=false;await refresh();}}"
+    "scan.onclick=()=>post('/ble/scan');read.onclick=()=>post('/ble/viron',{action:'read'});"
+    "el('vironForm').onsubmit=e=>{e.preventDefault();post('/ble/viron',{action:'save',address:addr.value.trim(),type:Number(typ.value),code:code.value});};"
+    "refresh();setInterval(refresh,2000);})();</script>";
+
+static esp_err_t ble_page_get(httpd_req_t *req)
+{
+    return send_static_page(req, "Bluetooth", PAGE_BLE, BLE_PAGE);
+}
+
+static const httpd_uri_t ble_page_uri = {
+    .uri = "/ble", .method = HTTP_GET, .handler = ble_page_get
+};
+
 static const httpd_uri_t root_uri = {
     .uri = "/",
     .method = HTTP_GET,
@@ -2751,6 +2819,7 @@ esp_err_t web_handlers_register(httpd_handle_t server)
     httpd_register_uri_handler(server, &unknown_msgs_clear_uri);
     httpd_register_uri_handler(server, &unknown_msgs_view_uri);
     httpd_register_uri_handler(server, &log_view_uri);
+    httpd_register_uri_handler(server, &ble_page_uri);
     ble_manager_register(server);
     web_log_register(server);                                 // /ws/log WebSocket
     httpd_register_uri_handler(server, &static_files_uri);  // /static/* wildcard
