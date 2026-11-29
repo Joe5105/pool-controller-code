@@ -1,4 +1,5 @@
 #include "ble_manager.h"
+#include "viron_ble.h"
 #include "wifi_provisioning.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -94,6 +95,7 @@ static void on_reset(int reason)
     s_scanning = false;
     s_error = reason;
     portEXIT_CRITICAL(&s_lock);
+    viron_reset(reason);
     ESP_LOGW(TAG, "BLE host reset: %d", reason);
 }
 
@@ -141,7 +143,7 @@ static esp_err_t scan_post(httpd_req_t *req)
         return httpd_resp_sendstr(req, "Connect to normal Wi-Fi before scanning");
     }
     portENTER_CRITICAL(&s_lock);
-    bool available = s_ready && !s_scanning;
+    bool available = s_ready && !s_scanning && !viron_busy();
     uint8_t own_type = s_own_addr_type;
     if (available) {
         s_count = 0;
@@ -206,6 +208,7 @@ static esp_err_t status_get(httpd_req_t *req)
         cJSON_AddStringToObject(obj, "name", d->name);
         cJSON_AddNumberToObject(obj, "rssi", d->rssi);
     }
+    viron_status(root);
     char *json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!json) return ESP_ERR_NO_MEM;
@@ -216,34 +219,23 @@ static esp_err_t status_get(httpd_req_t *req)
     return rc;
 }
 
-static esp_err_t page_get(httpd_req_t *req)
+static esp_err_t viron_handler(httpd_req_t *req)
 {
-    httpd_resp_set_type(req, "text/html; charset=utf-8");
-    return httpd_resp_sendstr(req,
-        "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<title>Pool Bluetooth</title></head><body><p><a href='/'>Pool controller</a></p>"
-        "<h1>Bluetooth discovery</h1><p>Experimental; no device connections or commands.</p>"
-        "<button id='scan'>Scan for 10 seconds</button><p id='info'></p>"
-        "<pre id='devices' style='white-space:pre-wrap'></pre>"
-        "<script>const b=document.getElementById('scan'),i=document.getElementById('info'),"
-        "d=document.getElementById('devices');"
-        "async function refresh(){try{const r=await fetch('/ble/status',{cache:'no-store'});"
-        "if(!r.ok)throw Error(r.status);const s=await r.json();"
-        "b.disabled=!s.ready||s.scanning;"
-        "i.textContent=(s.ready?'Ready':'Not ready')+(s.scanning?' - scanning':'')"
-        "+' | Error: '+s.last_error+' | Heap: '+s.free_heap+' B (min '+s.min_free_heap+' B)';"
-        "d.textContent=s.devices.sort((a,b)=>b.rssi-a.rssi).map(x=>"
-        "(x.name||'(unnamed)')+'  '+x.address+'  type '+x.address_type+'  '+x.rssi+' dBm').join('\\n');"
-        "}catch(e){i.textContent='Status unavailable';b.disabled=true;}}"
-        "b.onclick=async()=>{b.disabled=true;try{const r=await fetch('/ble/scan',{method:'POST'});"
-        "if(!r.ok)alert(await r.text());}catch(e){alert('Scan request failed');}await refresh();};"
-        "refresh();setInterval(refresh,2000);</script></body></html>");
+    portENTER_CRITICAL(&s_lock);
+    bool ready = s_ready && !s_scanning;
+    uint8_t own = s_own_addr_type;
+    portEXIT_CRITICAL(&s_lock);
+    if (!ready || !wifi_is_connected() || wifi_is_provisioning_active()) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        return httpd_resp_sendstr(req, "BLE busy or unavailable");
+    }
+    return viron_post(req, own);
 }
 
 void ble_manager_register(httpd_handle_t server)
 {
     static const httpd_uri_t endpoints[] = {
-        {.uri="/ble", .method=HTTP_GET, .handler=page_get},
+        {.uri="/ble/viron", .method=HTTP_POST, .handler=viron_handler},
         {.uri="/ble/status", .method=HTTP_GET, .handler=status_get},
         {.uri="/ble/scan", .method=HTTP_POST, .handler=scan_post},
     };
