@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS
         "main.c"
+        "ble_manager.c"
         "bus.c"
         "device_serial.c"
         "led_helper.c"
@@ -42,6 +43,7 @@ idf_component_register(
         esp_app_format
         app_update
         esp_wifi
+        bt
         esp_event
         esp_netif
         esp_http_server
