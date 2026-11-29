@@ -30,6 +30,7 @@
 #include "unknown_buffer.h"
 #include "heap_monitor.h"
 #include "ble_manager.h"
+#include "viron_ble.h"
 #include "firmware_update.h"
 #include "usage_report.h"
 
@@ -229,6 +230,7 @@ void app_main(void)
     ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_7, 1));
     ESP_ERROR_CHECK(gpio_set_direction(GPIO_NUM_7, GPIO_MODE_OUTPUT));
     ESP_LOGI(TAG, "External WiFi antenna selected");
+    viron_init();
     ESP_ERROR_CHECK(wifi_provisioning_init());
 
     // Initialize MQTT client (will start when WiFi connects)
