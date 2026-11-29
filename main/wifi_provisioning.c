@@ -12,6 +12,7 @@
 #include "freertos/event_groups.h"
 #include "freertos/timers.h"
 #include "esp_wifi.h"
+#include "driver/gpio.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -35,6 +36,13 @@ static httpd_handle_t s_httpd_handle = NULL;
 static int s_wifi_retry_count = 0;
 static int s_auth_failures = 0;
 static int64_t s_offline_since_us = 0;
+
+// Waveshare C6-Zero-B: app_main selects the external antenna (GPIO7 high).
+// Only the retry timer changes the antenna after startup.
+#define ANTENNA_RETRY_INTERVAL_US (60LL * 1000 * 1000)
+static bool s_external_antenna = true;
+static int64_t s_last_antenna_switch_us = 0;
+static unsigned s_antenna_fallback_count = 0;
 static TimerHandle_t s_wifi_retry_timer = NULL;
 static char s_device_ip_address[16] = {0};
 static char s_mdns_hostname[64] = {0};
@@ -115,11 +123,62 @@ static uint32_t backoff_delay_ms(void)
     return table[idx];
 }
 
+// Switch only immediately before a scheduled connection attempt, rather than
+// interrupting an in-flight scan/connection. Keep the last successful path.
+static void antenna_maybe_fallback(void)
+{
+    const int64_t now = esp_timer_get_time();
+    const int64_t offline_since = s_offline_since_us;
+    if (s_wifi_connected || offline_since == 0 ||
+        now - offline_since < ANTENNA_RETRY_INTERVAL_US ||
+        now - s_last_antenna_switch_us < ANTENNA_RETRY_INTERVAL_US) {
+        return;
+    }
+
+    // The station can already be associated while DHCP is still pending.
+    // Switching antenna cannot fix a DHCP problem.
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_ERR_WIFI_NOT_CONNECT) {
+        return;
+    }
+
+    // Don't disrupt an active rescue portal session. When the portal is up
+    // with no clients, recovery should still be possible on either antenna.
+    wifi_mode_t mode;
+    if (esp_wifi_get_mode(&mode) != ESP_OK) {
+        return;
+    }
+    if (mode == WIFI_MODE_APSTA || mode == WIFI_MODE_AP) {
+        wifi_sta_list_t clients = {0};
+        if (esp_wifi_ap_get_sta_list(&clients) != ESP_OK || clients.num != 0) {
+            return;
+        }
+    }
+
+    const bool external = !s_external_antenna;
+    esp_err_t err = gpio_set_level(GPIO_NUM_7, external ? 1 : 0);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Antenna fallback failed: %s", esp_err_to_name(err));
+        return;
+    }
+
+    s_external_antenna = external;
+    s_last_antenna_switch_us = now;
+    ++s_antenna_fallback_count;
+    ESP_LOGW(TAG, "WiFi antenna fallback #%u: %s (GPIO7=%d)",
+             s_antenna_fallback_count, external ? "external" : "internal",
+             external ? 1 : 0);
+}
+
 static void wifi_retry_timer_callback(TimerHandle_t xTimer)
 {
     if (!wifi_has_credentials()) {
         return;
     }
+    if (s_wifi_connected) {
+        return;
+    }
+    antenna_maybe_fallback();
     ESP_LOGI(TAG, "Retry timer expired, attempting reconnection (attempt %d)...",
              s_wifi_retry_count);
     esp_wifi_connect();
@@ -274,7 +333,8 @@ static void wifi_event_handler(void *arg,
         snprintf(s_device_ip_address, sizeof(s_device_ip_address),
                  IPSTR, IP2STR(&event->ip_info.ip));
 
-        ESP_LOGI(TAG, "Got IP: %s", s_device_ip_address);
+        ESP_LOGI(TAG, "Got IP: %s (antenna: %s)", s_device_ip_address,
+                 s_external_antenna ? "external" : "internal");
         log_web_endpoints(s_device_ip_address);
         s_wifi_connected = true;
         s_wifi_retry_count = 0;
