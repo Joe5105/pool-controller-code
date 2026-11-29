@@ -16,4 +16,11 @@ cJSON *cJSON_AddNullToObject(cJSON *, const char *);
 char *cJSON_PrintUnformatted(const cJSON *);
 void cJSON_Delete(cJSON *);
 void cJSON_free(void *);
+/* BLE publishers are linked out of the existing host tests. These are API
+ * declarations only, not mocks of BLE runtime behaviour. */
+cJSON *cJSON_AddArrayToObject(cJSON *, const char *);
+cJSON *cJSON_GetObjectItem(const cJSON *, const char *);
+int cJSON_IsTrue(const cJSON *);
+double cJSON_GetNumberValue(const cJSON *);
+cJSON *cJSON_Duplicate(const cJSON *, int);
 #endif

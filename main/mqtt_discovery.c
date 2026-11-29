@@ -1,5 +1,5 @@
 #include "mqtt_discovery.h"
-#include "viron_ble.h"
+#include "viron_telemetry.h"
 #include "config.h"
 #include "mqtt_poolclient.h"
 #include "message_decoder.h"
@@ -2297,7 +2297,9 @@ void mqtt_publish_viron_ble(void){
     viron_status(root);
     cJSON *j=cJSON_GetObjectItem(root,"viron");
     if(!cJSON_IsTrue(cJSON_GetObjectItem(j,"configured"))){cJSON_Delete(root);return;}
-    unsigned expire=(unsigned)cJSON_GetObjectItem(j,"stale_after")->valueint;
+    double expiry=cJSON_GetNumberValue(cJSON_GetObjectItem(j,"stale_after"));
+    if(!(expiry>=90&&expiry<=900)){cJSON_Delete(root);return;}
+    unsigned expire=(unsigned)expiry;
     char id[32],state[96],av[96];mqtt_get_device_id(id,sizeof(id));
     snprintf(state,sizeof(state),"pool/%s/ble/viron/state",id);
     snprintf(av,sizeof(av),"pool/%s/ble/viron/availability",id);
@@ -2324,11 +2326,13 @@ void mqtt_publish_viron_ble(void){
         if(json){
             if(mqtt_publish(state,json,1,false)==ESP_OK){
                 last_sample=seq;
-                if(!online&&mqtt_publish(av,"online",1,true)==ESP_OK)online=true;
             }
             cJSON_free(json);
         }
     }
+    // Retry availability publication if the broker rejected it, even when
+    // no new sample has arrived in the meantime.
+    if(fresh&&last_sample==seq&&seq!=0&&!online&&mqtt_publish(av,"online",1,true)==ESP_OK)online=true;
     if(!fresh&&online&&mqtt_publish(av,"offline",1,true)==ESP_OK)online=false;
     cJSON_Delete(root);
 }
