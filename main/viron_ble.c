@@ -143,7 +143,8 @@ static int svc_cb(uint16_t ch,const struct ble_gatt_error *e,const struct ble_ga
     if(e->status==0&&s){start=s->start_handle;end=s->end_handle;return 0;}
     if(e->status!=BLE_HS_EDONE||!start){failed("Viron service discovery",e->status==BLE_HS_EDONE?-1:e->status);return 0;}
     status("Discovering characteristics",0);int rc=ble_gattc_disc_all_chrs(conn,start,end,chr_cb,NULL);
-    if(rc)failed("Characteristic discovery",rc);return 0;
+    if(rc)failed("Characteristic discovery",rc);
+    return 0;
 }
 static int gap(struct ble_gap_event *e,void *arg){
     (void)arg;
@@ -163,7 +164,8 @@ static esp_err_t begin(uint8_t own){
     ble_addr_t peer={.type=cfg.type};memcpy(peer.val,cfg.addr,6);
     portENTER_CRITICAL(&lock);busy=true;stage="Connecting";error=0;portEXIT_CRITICAL(&lock);
     int rc=ble_gap_connect(own,&peer,10000,NULL,gap,NULL);
-    if(rc){failed("Connection start",rc);return ESP_FAIL;}return ESP_OK;
+    if(rc){failed("Connection start",rc);return ESP_FAIL;}
+    return ESP_OK;
 }
 static uint16_t u16(const uint8_t *p){return p[0]|((uint16_t)p[1]<<8);}
 static uint32_t u32(const uint8_t *p){return p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
@@ -190,8 +192,8 @@ void viron_status(cJSON *root){
 esp_err_t viron_post(httpd_req_t *req,uint8_t own){
     if(viron_busy()){httpd_resp_set_status(req,"409 Conflict");return httpd_resp_sendstr(req,"Read already running");}
     char buf[256]={0};
-    if(req->content_len<=0||req->content_len>=sizeof(buf))return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"Invalid request size");
-    int off=0;while(off<req->content_len){int n=httpd_req_recv(req,buf+off,req->content_len-off);if(n<=0){mbedtls_platform_zeroize(buf,sizeof(buf));return ESP_FAIL;}off+=n;}
+    if(req->content_len==0||req->content_len>=sizeof(buf))return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"Invalid request size");
+    size_t off=0;while(off<req->content_len){int n=httpd_req_recv(req,buf+off,req->content_len-off);if(n<=0){mbedtls_platform_zeroize(buf,sizeof(buf));return ESP_FAIL;}off+=n;}
     cJSON *j=cJSON_Parse(buf);mbedtls_platform_zeroize(buf,sizeof(buf));
     if(!j)return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"Invalid JSON");
     cJSON *action=cJSON_GetObjectItemCaseSensitive(j,"action");
