@@ -1,5 +1,6 @@
 #include "web_handlers.h"
 #include "ble_manager.h"
+#include "viron_ble.h"
 #include "config.h"
 #include "wifi_provisioning.h"
 #include "pool_state.h"
@@ -290,6 +291,7 @@ static const char DASHBOARD_PAGE_HEAD[] =
     "<div class='chips'>";
 
 static const char DASHBOARD_PAGE_BODY[] =
+    "<a id='ble-chip' class='chip' href='/ble' hidden></a>"
     "<a id='fw-chip' class='chip' href='/update' hidden></a>"
     "</div>"
     "<div id='err' role='alert' data-variant='danger' hidden class='mb-4'></div>"
@@ -323,7 +325,18 @@ static const char DASHBOARD_PAGE_BODY[] =
     "r+=row('Heater '+(ht.index+1),ht.state?pill(ht.state):'',sp);});"
     "h+=rows(r);if(h)out.push(card('temp','Temperature',h));"
     // Water chemistry
-    "const c=d.chlorinator;h='';r='';"
+    "const c=d.chlorinator;const v=d.viron||{};h='';r='';"
+    "const bc=$('ble-chip');let bt='BLE not configured',bd='';"
+    "if(v.configured){if(v.fresh){"
+    "bt='Viron BLE'+(typeof v.rssi==='number'?', '+v.rssi+' dBm':' ready');"
+    "bd=typeof v.rssi==='number'&&v.rssi<=-85?'warn':'ok';"
+    "}else if(v.busy){bt='Viron BLE reading';bd='warn';}"
+    "else if(v.valid){bt='Viron BLE stale';bd='warn';}"
+    "else if(v.error){bt='Viron BLE unavailable';bd='bad';}"
+    "else{bt=v.poll_enabled?'Viron BLE awaiting data':'Viron BLE polling off';}}"
+    "bc.innerHTML='<span class=\"dot '+bd+'\"></span>'+esc(bt);"
+    "bc.title=v.configured&&v.valid?'Last successful read '+v.age_seconds+'s ago; RSSI from that connection':'Bluetooth settings';"
+    "bc.hidden=false;"
     "const met=(v,u,lbl,sp)=>'<div class=\"metric\"><b>'+(v!=null?v+(u?'<small> '+u+'</small>':''):'—')+'</b>'"
     "+'<span class=\"muted small\">'+lbl+(sp!=null?' · target '+sp:'')+'</span></div>';"
     "const ph=v=>v!=null?v.toFixed(1):v;"
@@ -336,6 +349,20 @@ static const char DASHBOARD_PAGE_BODY[] =
     "if(c.low_salt_cell_running_time!=null)r+=row('Low salt cell running time',c.low_salt_cell_running_time+' h');"
     "if(c.previous_day_cell_load!=null)r+=row('Previous day cell load',c.previous_day_cell_load+'%');"
     "if(c.chlor_output_level!=null)r+=row('Chlorine output level',c.chlor_output_level);"
+    // The bus remains authoritative for existing chemistry fields. Add
+    // only complementary Viron readings, with independent sample freshness.
+    "if(v.configured){"
+    "const bp=(s,cls)=>'<span class=\"pill '+cls+'\">'+esc(s)+'</span>';"
+    "if(v.fresh){"
+    "r+=row('Chlorinator cell',bp(v.cell_running?'Producing':'Idle',v.cell_running?'':'off'),'Bluetooth');"
+    "r+=row('Chlorine status',bp(v.chlorine_text||'Unknown',!v.chemistry_valid||!v.chemistry_current||v.chlorine_text==='No measurement'?'off':v.chlorine_text==='OK'?'':'warn'));"
+    "r+=row('Chemistry readings',bp(!v.chemistry_valid?'Invalid':v.chemistry_current?'Current':'Not current',v.chemistry_valid&&v.chemistry_current?'':'warn'));"
+    "r+=row('Low salt warning',bp(v.low_salt?'Low salt':'None reported',v.low_salt?'warn':'off'));"
+    "if(v.info_message!==0&&!v.low_salt)r+=row('Chlorinator message',esc(v.info_text||'Unknown'));"
+    "r+=row('Cell reversals',esc(v.reversals));"
+    "r+=row('Acid dosing inhibit',esc(v.acid_inhibit_text||'Unknown')+(v.acid_inhibit_status===2?' · '+v.acid_inhibit_minutes+' min':''));"
+    "r+=row('BLE updated',esc(v.age_seconds)+'s ago');"
+    "}else{r+=row('Bluetooth telemetry','<a href=\"/ble\" class=\"muted\">'+esc(v.valid?'Stale':v.error?'Unavailable':v.busy?'Reading…':'Awaiting data')+'</a>');}}"
     "h+=rows(r);if(h)out.push(card('droplet','Water chemistry',h));"
     // Equipment
     "r='';const p=d.pump||{};"
@@ -1363,6 +1390,14 @@ static esp_err_t status_get_handler(httpd_req_t *req)
         }
     }
     cJSON_AddStringToObject(root, "time_since_last_update", age_str);
+
+    // Reuse the cached BLE snapshot; no radio traffic from the dashboard.
+    viron_status(root);
+    cJSON *viron = cJSON_GetObjectItemCaseSensitive(root, "viron");
+    if (viron) {
+        cJSON_DeleteItemFromObjectCaseSensitive(viron, "address");
+        cJSON_DeleteItemFromObjectCaseSensitive(viron, "address_type");
+    }
 
     char *json_resp = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -2475,7 +2510,7 @@ static const char BLE_PAGE[] =
     "cell(tr,d.rssi+' dBm');const btn=document.createElement('button');btn.type='button';btn.className='outline';btn.textContent='Select';"
     "btn.onclick=()=>{addr.value=d.address;typ.value=String(d.address_type);code.value='';code.focus();};cell(tr,'').appendChild(btn);}}"
     "function reading(v){const d=el('vironData');d.replaceChildren();if(!v.valid)return;"
-    "const yes=x=>x?'Yes':'No';const rows=[['Sample age',v.age_seconds+' s'+(v.fresh?'':' (stale)')],['pH',v.ph],['pH target',v.ph_target],"
+    "const yes=x=>x?'Yes':'No';const rows=[['Sample age',v.age_seconds+' s'+(v.fresh?'':' (stale)')],['Connection RSSI',v.rssi==null?'Unavailable':v.rssi+' dBm'],['pH',v.ph],['pH target',v.ph_target],"
     "['Cell running',yes(v.cell_running)],['Pump running',yes(v.pump_running)],['Chemistry valid',yes(v.chemistry_valid)],"
     "['Chemistry current',yes(v.chemistry_current)],['Low salt warning',yes(v.low_salt)],['Message',v.info_text],"
     "['Chlorine status',v.chlorine_text],['Cell hours',v.cell_hours],['Low salt cell hours',v.low_salt_hours],"

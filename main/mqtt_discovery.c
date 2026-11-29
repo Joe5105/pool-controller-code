@@ -2229,6 +2229,7 @@ void mqtt_publish_discovery(void)
 typedef struct {const char *key,*name,*unit,*cls;bool binary;} viron_entity_t;
 static const viron_entity_t viron_entities[]={
     {"cell_running","BLE Cell running",NULL,"running",true},
+    {"rssi","BLE Chlorinator signal strength","dBm","signal_strength",false},
     {"pump_running","BLE Pump running",NULL,"running",true},
     {"chemistry_valid","BLE Chemistry valid",NULL,NULL,true},
     {"chemistry_current","BLE Chemistry current",NULL,NULL,true},
@@ -2266,6 +2267,10 @@ static bool discover_viron(const char *id,const char *state,const char *availabi
         cJSON_AddStringToObject(root,"value_template",tpl);
         if(e->unit)cJSON_AddStringToObject(root,"unit_of_measurement",e->unit);
         if(e->cls)cJSON_AddStringToObject(root,"device_class",e->cls);
+        if(!strcmp(e->key,"rssi")){
+            cJSON_AddStringToObject(root,"state_class","measurement");
+            cJSON_AddStringToObject(root,"entity_category","diagnostic");
+        }
         cJSON_AddNumberToObject(root,"expire_after",expire);
         add_entity_ids(root,component,suffix,uid,"ble_viron_%s",e->key);
         cJSON *av=cJSON_AddArrayToObject(root,"availability");

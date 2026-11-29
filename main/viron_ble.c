@@ -23,7 +23,7 @@ static const char *names[N]={"Session key","Authentication","State","Setup","Cap
 static const uint8_t secret[16]={0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c};
 typedef struct {uint8_t version,type,addr[6];char code[17];} cfg_t;
 static cfg_t cfg;
-typedef struct {uint8_t data[N][20];int64_t timestamp;} sample_t;
+typedef struct {uint8_t data[N][20];int64_t timestamp;int8_t rssi;bool rssi_valid;} sample_t;
 static sample_t sample,work;
 static portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
 static bool busy,valid,success;
@@ -134,6 +134,11 @@ static int read_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_at
     if(s[0]>2||s[1]>3||s[7]>7||s[8]>23||s[9]>59||s[10]>59||c[8]>2||c[9]>2||set[2]>2){
         failed("Invalid decrypted data / check access code",-3);return 0;
     }
+    // Sample the connected peer immediately before disconnecting. An RSSI
+    // failure must not invalidate an otherwise successful chemistry read.
+    int8_t rssi=127;
+    work.rssi_valid=ble_gap_conn_rssi(conn,&rssi)==0&&rssi!=127;
+    work.rssi=rssi;
     work.timestamp=esp_timer_get_time();
     portENTER_CRITICAL(&lock);sample=work;valid=true;stage="Read successful";error=0;portEXIT_CRITICAL(&lock);
     success=true;ESP_LOGI(TAG,"Read-only Viron telemetry received");
@@ -233,6 +238,8 @@ void viron_status(cJSON *root){
     const uint8_t *st=snap.data[STATE],*stats=snap.data[STATS],*settings=snap.data[SETTINGS],*setup=snap.data[SETUP];
     cJSON_AddNumberToObject(j,"age_seconds",(esp_timer_get_time()-snap.timestamp)/1000000);
     cJSON_AddNumberToObject(j,"sample_id",(double)snap.timestamp);
+    if(snap.rssi_valid)cJSON_AddNumberToObject(j,"rssi",snap.rssi);
+    else cJSON_AddNullToObject(j,"rssi");
     cJSON_AddNumberToObject(j,"ph",st[6]/10.0);cJSON_AddNumberToObject(j,"ph_target",setup[1]/10.0);
     cJSON_AddNumberToObject(j,"chlorine_status",st[7]);cJSON_AddNumberToObject(j,"info_message",st[3]);
     cJSON_AddStringToObject(j,"info_text",info_text(st[3]));
