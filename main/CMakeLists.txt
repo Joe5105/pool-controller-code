@@ -2,6 +2,7 @@ idf_component_register(
     SRCS
         "main.c"
         "ble_manager.c"
+        "viron_ble.c"
         "bus.c"
         "device_serial.c"
         "led_helper.c"
