@@ -159,6 +159,7 @@ static void confirm_ota_image_when_stable(void)
     ESP_LOGI(TAG, "First boot after OTA update - confirming the image in %d s unless it resets",
              OTA_CONFIRM_DELAY_MS / 1000);
     vTaskDelay(pdMS_TO_TICKS(OTA_CONFIRM_DELAY_MS));
+    ESP_LOGI(TAG, "Before OTA confirmation: main stack minimum free=%u B; heap minimum free=%lu B", (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned long)esp_get_minimum_free_heap_size());
 
     esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
     if (err == ESP_OK) {
@@ -176,6 +177,7 @@ void app_main(void)
 {
     // Configure logging early to control verbosity during startup
     configure_log_levels();
+    ESP_LOGI(TAG, "Boot reset reason: %d", (int)esp_reset_reason());
 
     // Init NVS (required for Wi-Fi and provisioning)
     esp_err_t ret = nvs_flash_init();

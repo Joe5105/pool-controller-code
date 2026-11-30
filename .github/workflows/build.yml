@@ -2,7 +2,7 @@ name: Build & Release
 
 on:
   push:
-    branches: [main, feature/native-ble]
+    branches: [main, feature/native-ble, feature/recorder-only]
     tags: ['v*']
   pull_request:
     branches: [main]

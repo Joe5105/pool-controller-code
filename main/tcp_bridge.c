@@ -1,4 +1,5 @@
 #include "tcp_bridge.h"
+#include "diag_stack.h"
 #include "framing.h"
 #include "config.h"
 #include "web_log.h"
@@ -222,7 +223,9 @@ static void tcp_bridge_task(void *pvParameters)
     }
 
     // Main loop - always reads UART, optionally bridges to TCP client
+    TickType_t stack_last=0;
     while (!s_stop_requested) {
+        diag_stack_sample("tcp_bridge", &stack_last);
         // Check for new client connection (non-blocking)
         if (client_sock < 0) {
             struct sockaddr_in client_addr = {0};

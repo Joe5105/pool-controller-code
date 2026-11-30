@@ -3,6 +3,7 @@ idf_component_register(
         "main.c"
         "ble_manager.c"
         "viron_ble.c"
+        "viron_trace.c"
         "bus.c"
         "device_serial.c"
         "led_helper.c"

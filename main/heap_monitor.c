@@ -28,7 +28,7 @@ static void heap_monitor_task(void *arg)
         ESP_LOGI(TAG, "heap: free=%lu B, min_free=%lu B, largest_block=%u B",
                  (unsigned long)free_now, (unsigned long)free_min, (unsigned)largest);
 
-        vTaskDelay(pdMS_TO_TICKS(HEAP_MONITOR_INTERVAL_MS));
+        vTaskDelay(pdMS_TO_TICKS(xTaskGetTickCount()<pdMS_TO_TICKS(120000)?15000:HEAP_MONITOR_INTERVAL_MS));
     }
 }
 

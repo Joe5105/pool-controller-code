@@ -1,6 +1,7 @@
 #include "web_handlers.h"
 #include "ble_manager.h"
 #include "viron_ble.h"
+#include "viron_trace.h"
 #include "config.h"
 #include "wifi_provisioning.h"
 #include "pool_state.h"
@@ -96,6 +97,7 @@ typedef enum {
     PAGE_STATUS,
     PAGE_UNKNOWN,
     PAGE_LOG,
+    PAGE_BLE_DIAG,
     PAGE_COUNT
 } web_page_t;
 
@@ -116,6 +118,7 @@ static const struct {
     [PAGE_STATUS]   = { "Diagnostics", "/status_view",       "braces",   "Status JSON" },
     [PAGE_UNKNOWN]  = { NULL,          "/unknown_msgs_view", "help",     "Unknown messages" },
     [PAGE_LOG]      = { NULL,          "/log_view",          "terminal", "Debug log" },
+    [PAGE_BLE_DIAG] = { NULL,          "/ble?diagnostics=1", "bluetooth", "Bluetooth diagnostics" },
 };
 
 // Sends `s` as one chunk of a chunked response. NULL and empty strings are
@@ -2517,13 +2520,6 @@ static const char BLE_PAGE[] =
     "<span class='muted small' id='bleScanStatus'></span></div>"
     "<div class='table-wrap fit'><table><thead><tr><th>Device</th><th>RSSI</th><th></th></tr></thead>"
     "<tbody id='bleDevices'><tr><td colspan='3'>Awaiting scan</td></tr></tbody></table></div></details></section>"
-    "<section class='card'><h2><i class='i i-cpu' aria-hidden='true'></i>Diagnostics</h2>"
-    "<details><summary>Bluetooth and memory</summary><dl class='kv mt-4'>"
-    "<dt>Bluetooth</dt><dd id='bleState'>Loading...</dd><dt>Free heap</dt><dd id='bleHeap'>&mdash;</dd>"
-    "<dt>Minimum heap</dt><dd id='bleMin'>&mdash;</dd><dt>Largest block</dt><dd id='bleBlock'>&mdash;</dd>"
-    "<dt>Consecutive failures</dt><dd id='bleFailures'>&mdash;</dd>"
-    "<dt>Last BLE error</dt><dd id='bleError'>&mdash;</dd></dl></details>"
-    "<p class='muted small mt-4'>Radio antenna and fallback information is on the <a href='/wifi'>WiFi page</a>.</p></section>"
     "</div>"
     "<script>(function(){const el=id=>document.getElementById(id);let loaded=false,pending=false,loading=false,lastDevices='',hasScanned=false;"
     "const scan=el('bleScan'),save=el('vironSave'),read=el('vironRead'),addr=el('vironAddress'),typ=el('vironType'),code=el('vironCode'),pollSave=el('pollSave');"
@@ -2558,9 +2554,6 @@ static const char BLE_PAGE[] =
     "chip(s.scanning?'Scanning':!s.ready?'Bluetooth unavailable':v.fresh?'Viron BLE ready':v.error?'Viron BLE unavailable':v.valid?'Viron BLE stale':'Bluetooth ready',s.scanning?'warn':!s.ready?'bad':v.fresh?'ok':v.error?'bad':v.valid?'warn':'');"
     "el('pollChip').textContent=v.poll_enabled?'Polling every '+v.poll_seconds+' s':'Polling off';"
     "el('bleScanStatus').textContent=s.scanning?'Scanning…':(s.devices||[]).length?(s.devices||[]).length+' devices':'';"
-    "el('bleState').textContent=s.ready?'Ready':'Not ready';"
-    "el('bleHeap').textContent=s.free_heap+' B';el('bleMin').textContent=s.min_free_heap+' B';el('bleBlock').textContent=s.largest_free_block+' B';"
-    "el('bleFailures').textContent=v.consecutive_failures||0;el('bleError').textContent=v.error||s.last_error||0;"
     "if(!loaded){el('pollEnabled').checked=v.poll_enabled;el('pollSeconds').value=v.poll_seconds;if(v.configured){addr.value=v.address;typ.value=String(v.address_type);}else el('bleDiscovery').open=true;loaded=true;}"
     "el('vironStage').textContent=(v.stage||'Not configured')+(v.error?' (error '+v.error+')':'');devices(s.devices||[]);reading(v);"
     "}catch(e){chip('Bluetooth status unavailable','bad');scan.disabled=save.disabled=read.disabled=pollSave.disabled=true;"
@@ -2575,8 +2568,44 @@ static const char BLE_PAGE[] =
     "el('vironForm').onsubmit=e=>{e.preventDefault();post('/ble/viron',{action:'save',address:addr.value.trim(),type:Number(typ.value),code:code.value});};"
     "refresh();setInterval(refresh,2000);document.addEventListener('visibilitychange',refresh);})();</script>";
 
+static const char BLE_DIAG_PAGE[] =
+    "<div class='page-head'><h1>Bluetooth diagnostics</h1></div>"
+    "<p class='lead'>Connection health, memory and passive Viron protocol recording.</p>"
+    "<div class='cards wide'>"
+    "<section class='card'><h2><i class='i i-cpu' aria-hidden='true'></i>Bluetooth and memory</h2>"
+    "<dl class='kv'><dt>Bluetooth</dt><dd id='bleState'>Loading...</dd>"
+    "<dt>Free heap</dt><dd id='bleHeap'>&mdash;</dd>"
+    "<dt>Minimum heap</dt><dd id='bleMin'>&mdash;</dd>"
+    "<dt>Largest block</dt><dd id='bleBlock'>&mdash;</dd>"
+    "<dt>Consecutive failures</dt><dd id='bleFailures'>&mdash;</dd>"
+    "<dt>Last BLE error</dt><dd id='bleError'>&mdash;</dd></dl>"
+    "<p id='diagError' class='muted small' role='status'></p>"
+    "<p class='muted small'>Antenna and fallback information: <a href='/wifi'>WiFi page</a>.</p></section>"
+    "<section class='card'><h2><i class='i i-download' aria-hidden='true'></i>Viron protocol recorder</h2>"
+    "<p>Passive recording of wired and Bluetooth messages. Last 512 events in RAM; older records are overwritten.</p>"
+    "<a href='/ble?trace=1'>Download Viron protocol correlation CSV</a>"
+    "<p class='muted small'>Reboot clears the trace. Startup stack measurements are in the Debug log.</p></section></div>"
+    "<script>(function(){const el=id=>document.getElementById(id);let busy=false;"
+    "async function refresh(){if(busy||document.hidden)return;busy=true;try{"
+    "const r=await fetch('/ble/status',{cache:'no-store'});if(!r.ok)throw Error(r.status);"
+    "const s=await r.json(),v=s.viron||{};"
+    "el('bleState').textContent=s.ready?'Ready':'Not ready';"
+    "el('bleHeap').textContent=s.free_heap+' B';el('bleMin').textContent=s.min_free_heap+' B';el('bleBlock').textContent=s.largest_free_block+' B';"
+    "el('bleFailures').textContent=v.consecutive_failures||0;el('bleError').textContent=v.error||s.last_error||0;"
+    "el('diagError').textContent='';"
+    "}catch(e){for(const id of ['bleState','bleHeap','bleMin','bleBlock','bleFailures','bleError'])el(id).textContent='—';"
+    "el('diagError').textContent='Cannot retrieve diagnostics.';}finally{busy=false;}}"
+    "refresh();setInterval(refresh,5000);document.addEventListener('visibilitychange',refresh);})();</script>";
+
 static esp_err_t ble_page_get(httpd_req_t *req)
 {
+    char query[64], value[8];
+    if(httpd_req_get_url_query_str(req,query,sizeof(query))==ESP_OK){
+        if(httpd_query_key_value(query,"trace",value,sizeof(value))==ESP_OK && strcmp(value,"1")==0)
+            return viron_trace_download(req);
+        if(httpd_query_key_value(query,"diagnostics",value,sizeof(value))==ESP_OK && strcmp(value,"1")==0)
+            return send_static_page(req,"Bluetooth diagnostics",PAGE_BLE_DIAG,BLE_DIAG_PAGE);
+    }
     return send_static_page(req, "Bluetooth", PAGE_BLE, BLE_PAGE);
 }
 
@@ -2896,7 +2925,8 @@ esp_err_t web_handlers_register(httpd_handle_t server)
     httpd_register_uri_handler(server, &unknown_msgs_clear_uri);
     httpd_register_uri_handler(server, &unknown_msgs_view_uri);
     httpd_register_uri_handler(server, &log_view_uri);
-    httpd_register_uri_handler(server, &ble_page_uri);
+    esp_err_t ble_page_rc = httpd_register_uri_handler(server, &ble_page_uri);
+    if (ble_page_rc != ESP_OK) ESP_LOGE(TAG, "BLE page registration: %s", esp_err_to_name(ble_page_rc));
     ble_manager_register(server);
     web_log_register(server);                                 // /ws/log WebSocket
     httpd_register_uri_handler(server, &static_files_uri);  // /static/* wildcard

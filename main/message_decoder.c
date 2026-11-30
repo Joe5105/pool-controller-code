@@ -1,4 +1,5 @@
 #include "message_decoder.h"
+#include "viron_trace.h"
 #include "config.h"
 #include "framing.h"
 #include "mqtt_publish.h"
@@ -4718,6 +4719,7 @@ bool decode_message(const uint8_t *data, int len, message_decoder_context_t *ctx
         state_unlock(ctx, false, NULL);
     }
 
+    if (src_hi == 0x00 && src_lo == 0x84) viron_trace_bus(data[7], payload, payload_len);
     bool decoded = dispatch_message(data, len, payload, payload_len, addr_info, ctx);
 
     // Increment global and per-device counters.

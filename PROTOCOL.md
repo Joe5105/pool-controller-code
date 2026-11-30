@@ -3247,3 +3247,8 @@ The Connect 10 bus uses:
 ```
 
 **Decoded:** Touchscreen broadcasts Pool mode to all devices.
+
+
+### Experimental passive Viron recorder
+
+Recorder-only branch based on 609703a, without chemistry writes or new control discovery. Diagnostics > Bluetooth diagnostics (/ble?diagnostics=1) links to /ble?trace=1. The 512-row RAM ring records validated Viron CMD38 slot 0B D6–EB and C3/C4, CMD12, CMD1D/1F, and successful BLE telemetry. D7/0B=0E 01 on a 27,000 L installation is a candidate volume in 100 L units; E9 and EA purpose unknown. CSV epoch zero means clock not set; reset and OTA state are ESP-IDF enums. No extra equipment requests or flash storage; reboot clears records. Startup stack watermarks in debug log.

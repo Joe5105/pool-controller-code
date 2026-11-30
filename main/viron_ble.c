@@ -1,6 +1,7 @@
 // Viron protocol adapted from pbutterworth/pychlorinator (MIT).
 // See third_party/pychlorinator-LICENSE.txt. No equipment control writes.
 #include "viron_ble.h"
+#include "viron_trace.h"
 #include "freertos/FreeRTOS.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -141,6 +142,7 @@ static int read_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_at
     work.rssi=rssi;
     work.timestamp=esp_timer_get_time();
     portENTER_CRITICAL(&lock);sample=work;valid=true;stage="Read successful";error=0;portEXIT_CRITICAL(&lock);
+    viron_trace_ble(work.data[STATE],work.data[STATS],work.data[SETTINGS],work.data[SETUP],work.data[CAPS]);
     success=true;ESP_LOGI(TAG,"Read-only Viron telemetry received");
     if(ble_gap_terminate(conn,BLE_ERR_REM_USER_CONN_TERM)==BLE_HS_ENOTCONN)finish();
     return 0;

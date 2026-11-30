@@ -1,4 +1,5 @@
 #include "ble_manager.h"
+#include "diag_stack.h"
 #include "viron_ble.h"
 #include "wifi_provisioning.h"
 #include <stdbool.h>
@@ -41,7 +42,9 @@ static SemaphoreHandle_t s_op_mutex;
 static void poll_task(void *arg)
 {
     (void)arg;
+    TickType_t stack_last=0;
     for (;;) {
+        diag_stack_sample("viron_poll", &stack_last);
         if (xSemaphoreTake(s_op_mutex, 0) == pdTRUE) {
             portENTER_CRITICAL(&s_lock);
             bool ready=s_ready&&!s_scanning;
@@ -57,7 +60,9 @@ static void poll_task(void *arg)
 static void mqtt_task(void *arg)
 {
     (void)arg;
+    TickType_t stack_last=0;
     for (;;) {
+        diag_stack_sample("viron_mqtt", &stack_last);
         mqtt_publish_viron_ble();
         vTaskDelay(pdMS_TO_TICKS(2000));
     }
