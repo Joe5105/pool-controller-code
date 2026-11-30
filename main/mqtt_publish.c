@@ -31,6 +31,8 @@ static struct {
     bool orp;
     bool ph_setpoint;
     bool orp_setpoint;
+    bool viron_ph_control;
+    bool viron_orp_control;
     bool chlor_output_level;
     bool chlor_stats[CHLOR_STAT_COUNT];
     bool pump;
@@ -767,6 +769,16 @@ void mqtt_publish_chlorinator(const pool_state_t *current_state)
              current_state->orp_reading, current_state->orp_valid,
              current_state->ph_setpoint, current_state->orp_setpoint,
              current_state->chlor_output_level, current_state->chlor_output_level_valid);
+
+    // Publish the controls only after a Viron confirmation has been seen.
+    if (current_state->viron_ph_setpoint_seen && !s_discovery_published.viron_ph_control) {
+        mqtt_publish_viron_setpoint_control(true);
+        s_discovery_published.viron_ph_control = true;
+    }
+    if (current_state->viron_orp_setpoint_seen && !s_discovery_published.viron_orp_control) {
+        mqtt_publish_viron_setpoint_control(false);
+        s_discovery_published.viron_orp_control = true;
+    }
 
     // Check if anything changed
     if (s_last_published_state.ph_valid == current_state->ph_valid &&

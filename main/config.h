@@ -19,6 +19,14 @@
 
 // HTTP Server
 #define HTTP_SERVER_PORT               80
+// Observed touchscreen pH limits 4.0–10.0; deliberately narrower remote
+// limits to reduce accidental acid overdosing. ORP follows touchscreen limits.
+#define CHLOR_PH_REMOTE_MIN_TENTHS 72
+#define CHLOR_PH_REMOTE_MAX_TENTHS 78
+#define CHLOR_ORP_MIN_MV 200
+#define CHLOR_ORP_MAX_MV 800
+#define CHLOR_ORP_STEP_MV 5
+
 #define HTTP_MAX_URI_HANDLERS          32      // Includes experimental BLE endpoints; spare for growth
 #define HTTP_RECV_TIMEOUT_SEC          10      // Timeout for receiving requests
 #define HTTP_SEND_TIMEOUT_SEC          10      // Timeout for sending responses

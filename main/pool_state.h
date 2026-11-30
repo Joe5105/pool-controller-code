@@ -374,6 +374,8 @@ typedef struct {
     uint32_t orp_reading_ms;   // When orp_reading arrived (ms since boot)
     bool ph_setpoint_valid;
     bool orp_setpoint_valid;
+    bool viron_ph_setpoint_seen;  // Confirmed CMD 0x1D from address 0x0084
+    bool viron_orp_setpoint_seen;
     uint8_t chlor_mode;        // CMD 0x12 status byte, meaning unknown (see PROTOCOL.md)
     bool chlor_mode_valid;
     uint32_t chlor_stats[CHLOR_STAT_COUNT];   // Chlorinator statistics, indexed by chlor_stat_t

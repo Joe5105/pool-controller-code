@@ -103,6 +103,7 @@ void mqtt_publish_favourite_discovery_single(const pool_state_t *state);
 // first valid value (see mqtt_publish_chlorinator / mqtt_publish_pump).
 void mqtt_publish_ph_discovery_single(void);
 void mqtt_publish_orp_discovery_single(void);
+void mqtt_publish_viron_setpoint_control(bool ph);
 void mqtt_publish_ph_setpoint_discovery_single(void);
 void mqtt_publish_orp_setpoint_discovery_single(void);
 void mqtt_publish_chlor_output_level_discovery_single(void);

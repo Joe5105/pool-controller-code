@@ -191,6 +191,42 @@ static void send_cmd(const char *suffix, const char *payload)
 // Heater tests
 // ======================================================
 
+static void test_viron_targets(void)
+{
+    s_pool_state_mutex = (SemaphoreHandle_t)1;
+    s_pool_state.viron_ph_setpoint_seen = true;
+    s_pool_state.viron_orp_setpoint_seen = true;
+    s_pool_state.service_mode = false;
+    send_cmd("chlorinator/ph_setpoint/set", "7.4");
+    const uint8_t ph[] = {0x02,0xac,0x1d,0xff,0xff,0x80,0,0x1e,0x0f,0x76,1,0x4a,0,0x4b,3};
+    TEST_ASSERT(s_uart_calls == 1 && s_uart_len == sizeof(ph) && !memcmp(ph,s_uart_buf,sizeof(ph)), "Viron pH 7.4 exact frame");
+    send_cmd("chlorinator/orp_setpoint/set", "450");
+    const uint8_t orp[] = {0x02,0xac,0x1d,0xff,0xff,0x80,0,0x1e,0x0f,0x76,2,0xc2,1,0xc5,3};
+    TEST_ASSERT(s_uart_calls == 1 && s_uart_len == sizeof(orp) && !memcmp(orp,s_uart_buf,sizeof(orp)), "Viron ORP 450 exact frame");
+    send_cmd("chlorinator/orp_setpoint/set", "800");
+    TEST_ASSERT(s_uart_calls == 1 && s_uart_buf[11] == 0x20 && s_uart_buf[12] == 3, "ORP upper limit");
+    send_cmd("chlorinator/orp_setpoint/set", "200");
+    TEST_ASSERT(s_uart_calls == 1 && s_uart_buf[11] == 0xc8 && s_uart_buf[12] == 0, "ORP lower limit");
+    const char *bad[] = {"nan","inf","7.45","4.0","10.0","7.4x",""};
+    for (unsigned i=0; i<sizeof(bad)/sizeof(bad[0]); i++) {
+        send_cmd("chlorinator/ph_setpoint/set",bad[i]);
+        TEST_ASSERT(s_uart_calls == 0, "Reject invalid pH");
+    }
+    send_cmd("chlorinator/orp_setpoint/set","451");
+    TEST_ASSERT(s_uart_calls == 0,"Reject off-step ORP");
+    send_cmd("chlorinator/orp_setpoint/set","805");
+    TEST_ASSERT(s_uart_calls == 0,"Reject out-of-range ORP");
+    s_pool_state.service_mode = true;
+    send_cmd("chlorinator/orp_setpoint/set","450");
+    TEST_ASSERT(s_uart_calls == 0,"Reject service mode");
+    s_pool_state.service_mode = false;
+    s_pool_state.viron_ph_setpoint_seen = false;
+    send_cmd("chlorinator/ph_setpoint/set","7.4");
+    TEST_ASSERT(s_uart_calls == 0,"Require real Viron observation");
+    memset(&s_pool_state,0,sizeof(s_pool_state));
+    s_pool_state_mutex = NULL;
+}
+
 void test_heater_0_on(void)
 {
     send_cmd("heater/0/set", "ON");
@@ -926,6 +962,7 @@ int main(void)
     printf("======================================\n\n");
 
     printf("--- Heater Tests ---\n");
+    test_viron_targets();
     test_heater_0_on();
     test_heater_0_off();
     test_heater_1_on();

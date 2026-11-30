@@ -3247,3 +3247,8 @@ The Connect 10 bus uses:
 ```
 
 **Decoded:** Touchscreen broadcasts Pool mode to all devices.
+
+
+### Viron chemistry setpoint requests (CMD 0x1E, experimental ESP transmission)
+
+Controlled captures on 2026-11-30 (Viron 5.8, Touchscreen 3.10) show a broadcast from 0x0050 with payload `channel, value_lo, value_hi`: channel 1 pH ×10 (4.0–10.0, step 0.1), channel 2 ORP in mV (200–800, step 5). Chlorinator 0x0084 replies CMD 0x1D with the same payload and CMD 0x38 register C3/0B (pH) or C4/0B (ORP) containing the 16-bit LE value. Examples: pH 7.4 = `01 4A 00`; ORP 450 = `02 C2 01`. Remote controls deliberately limit pH to 7.2–7.8; device limits are not recommended chemistry targets. ESP writes use its own address 0xAC1D; acceptance not yet hardware-validated. State remains based on received 0x1D, never on a write request or UART echo.

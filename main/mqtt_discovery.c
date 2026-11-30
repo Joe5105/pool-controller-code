@@ -1775,6 +1775,39 @@ static void publish_single(void (*publish_fn)(const char *device_id, const char 
 
 void mqtt_publish_ph_discovery_single(void)                { publish_single(publish_ph_discovery); }
 void mqtt_publish_orp_discovery_single(void)               { publish_single(publish_orp_discovery); }
+// Keep existing read-only sensors and introduce separate non-optimistic numbers.
+void mqtt_publish_viron_setpoint_control(bool ph)
+{
+    char device_id[32], mac_suffix[DEVICE_MAC_SUFFIX_LEN];
+    mqtt_get_device_id(device_id, sizeof(device_id));
+    device_get_mac_suffix(mac_suffix, sizeof(mac_suffix));
+    const char *key = ph ? "ph_setpoint" : "orp_setpoint";
+    char state[128], command[128], avail[128], uid[80], tmpl[64];
+    snprintf(state, sizeof(state), "pool/%s/chlorinator/state", device_id);
+    snprintf(command, sizeof(command), "pool/%s/chlorinator/%s/set", device_id, key);
+    snprintf(avail, sizeof(avail), "pool/%s/availability", device_id);
+    snprintf(uid, sizeof(uid), DISCOVERY_ID_PREFIX "_%s_viron_%s_control", mac_suffix, key);
+    snprintf(tmpl, sizeof(tmpl), "{{ value_json.%s }}", key);
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return;
+    cJSON_AddStringToObject(root, "name", ph ? "pH Target Control" : "ORP Target Control");
+    cJSON_AddStringToObject(root, "icon", ph ? "mdi:ph" : "mdi:water-check");
+    cJSON_AddStringToObject(root, "state_topic", state);
+    cJSON_AddStringToObject(root, "command_topic", command);
+    cJSON_AddStringToObject(root, "availability_topic", avail);
+    cJSON_AddStringToObject(root, "value_template", tmpl);
+    cJSON_AddStringToObject(root, "mode", "box");
+    cJSON_AddNumberToObject(root, "min", ph ? CHLOR_PH_REMOTE_MIN_TENTHS / 10.0 : CHLOR_ORP_MIN_MV);
+    cJSON_AddNumberToObject(root, "max", ph ? CHLOR_PH_REMOTE_MAX_TENTHS / 10.0 : CHLOR_ORP_MAX_MV);
+    cJSON_AddNumberToObject(root, "step", ph ? 0.1 : CHLOR_ORP_STEP_MV);
+    if (!ph) cJSON_AddStringToObject(root, "unit_of_measurement", "mV");
+    add_entity_ids(root, "number", mac_suffix, uid, "viron_%s_control", key);
+    cJSON_AddItemToObject(root, "device", build_device_cjson(device_id, mac_suffix));
+    char *json = cJSON_PrintUnformatted(root);
+    if (json) { publish_discovery("number", uid, json); cJSON_free(json); }
+    cJSON_Delete(root);
+}
+
 void mqtt_publish_ph_setpoint_discovery_single(void)       { publish_single(publish_ph_setpoint_discovery); }
 void mqtt_publish_orp_setpoint_discovery_single(void)      { publish_single(publish_orp_setpoint_discovery); }
 void mqtt_publish_chlor_output_level_discovery_single(void) { publish_single(publish_chlor_output_level_discovery); }

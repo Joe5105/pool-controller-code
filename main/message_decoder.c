@@ -2925,6 +2925,7 @@ static bool handle_chlor_ph_setpoint(
     if (!state_lock(ctx, "pH setpoint")) return true;
     ctx->pool_state->ph_setpoint = value;
     ctx->pool_state->ph_setpoint_valid = true;
+    if (data[1] == 0x00 && data[2] == 0x84) ctx->pool_state->viron_ph_setpoint_seen = true;
     state_unlock(ctx, true, &snapshot);
 
     if (ctx->enable_mqtt) {
@@ -2955,6 +2956,7 @@ static bool handle_chlor_orp_setpoint(
     if (!state_lock(ctx, "ORP setpoint")) return true;
     ctx->pool_state->orp_setpoint = value;
     ctx->pool_state->orp_setpoint_valid = true;
+    if (data[1] == 0x00 && data[2] == 0x84) ctx->pool_state->viron_orp_setpoint_seen = true;
     state_unlock(ctx, true, &snapshot);
 
     if (ctx->enable_mqtt) {
@@ -4906,6 +4908,13 @@ static bool dispatch_message(
         if (payload[0] == 0x02) {
             return handle_chlor_orp_setpoint(data, len, payload, payload_len, addr_info, ctx);
         }
+    }
+    // A requested setpoint is not a confirmed setpoint (including our TX echo).
+    if (cmd == 0x1E && payload_len == 3 &&
+        (payload[0] == 0x01 || payload[0] == 0x02)) {
+        ESP_LOGI(TAG, "%s Chlorinator setpoint request: channel=%u value=%u",
+                 addr_info, payload[0], UINT16_LE(payload, 1));
+        return true;
     }
     if (cmd == 0x1F && payload_len >= 1) {
         if (payload[0] == 0x01) {

@@ -5,6 +5,7 @@
 #include "wifi_provisioning.h"
 #include "pool_state.h"
 #include "mqtt_poolclient.h"
+#include "mqtt_commands.h"
 #include "mqtt_discovery.h"
 #include "message_decoder.h"
 #include "unknown_buffer.h"
@@ -342,6 +343,8 @@ static const char DASHBOARD_PAGE_BODY[] =
     "const ph=v=>v!=null?v.toFixed(1):v;"
     "if(c.ph_reading!=null||c.ph_setpoint!=null||c.orp_reading!=null||c.orp_setpoint!=null)"
     "h+='<div class=\"metrics\">'+met(ph(c.ph_reading),'','pH',ph(c.ph_setpoint))+met(c.orp_reading,'mV','ORP',c.orp_setpoint)+'</div>';"
+    "if(c.ph_control&&c.ph_setpoint!=null)r+=row('pH target control','<button type=\\\"button\\\" id=\\\"ph-target\\\">Set target</button>', 'Remote range 7.2–7.8');"
+    "if(c.orp_control&&c.orp_setpoint!=null)r+=row('ORP target control','<button type=\\\"button\\\" id=\\\"orp-target\\\">Set target</button>', '200–800 mV · device limits');"
     "const rng=(lo,hi,u)=>(lo!=null?lo+u:'—')+' – '+(hi!=null?hi+u:'—');"
     "if(c.ph_lowest!=null||c.ph_highest!=null)r+=row('pH range measured',rng(c.ph_lowest,c.ph_highest,''));"
     "if(c.orp_lowest!=null||c.orp_highest!=null)r+=row('ORP range measured',rng(c.orp_lowest,c.orp_highest,' mV'));"
@@ -387,9 +390,17 @@ static const char DASHBOARD_PAGE_BODY[] =
     "if(r)out.push(card('cpu','Devices',rows(r)));"
     "$('cards').innerHTML=out.length?out.join(''):"
     "'<p class=\"muted\">No pool data yet. Readings appear here as the controller reports them on the bus.</p>';"
+    "if($('ph-target'))$('ph-target').onclick=()=>setTarget(true,c.ph_setpoint);"
+    "if($('orp-target'))$('orp-target').onclick=()=>setTarget(false,c.orp_setpoint);"
     "$('mode').innerHTML=(d.mode?'<span class=\"pill auto\">'+esc(d.mode)+' mode</span>':'')+(d.service_mode?' <span class=\"pill warn\">Service mode</span>':'');"
     "const age=d.time_since_last_update;"
     "$('updated').textContent=!age||age==='Never'?'No bus data yet':'Bus updated '+age;}"
+    "async function setTarget(ph,current){const label=ph?'pH':'ORP';"
+    "const value=prompt(label+' target ('+(ph?'7.2–7.8, step 0.1':'200–800 mV, step 5')+')',current);"
+    "if(value===null||!confirm('Change '+label+' target to '+value+'? This changes chemical dosing.'))return;"
+    "try{const r=await fetch('/chlorinator/target?kind='+(ph?'ph':'orp'),{method:'POST',headers:{'X-Pool-Control':'1'},body:value});"
+    "const j=await r.json();alert(j.success?'Command transmitted. Check the reported target for confirmation.':'Rejected or failed; check range and device status.');load();}"
+    "catch(e){alert('Command outcome unknown; check the reported target before retrying.');}}"
     "let busy=false;"
     "function load(){if(busy||document.hidden)return;busy=true;"
     "fetch('/status').then(r=>{if(!r.ok)throw new Error('HTTP '+r.status);return r.json();})"
@@ -1229,6 +1240,8 @@ static esp_err_t status_get_handler(httpd_req_t *req)
 
     // Chlorinator
     cJSON *chlorinator = cJSON_CreateObject();
+    cJSON_AddBoolToObject(chlorinator, "ph_control", state.viron_ph_setpoint_seen && !state.service_mode);
+    cJSON_AddBoolToObject(chlorinator, "orp_control", state.viron_orp_setpoint_seen && !state.service_mode);
     if (state.ph_setpoint_valid) {
         cJSON_AddNumberToObject(chlorinator, "ph_setpoint", state.ph_setpoint / 10.0);
     } else {
@@ -2608,6 +2621,33 @@ static const httpd_uri_t provision_uri = {
     .handler = provision_post_handler
 };
 
+static esp_err_t chlor_target_post_handler(httpd_req_t *req)
+{
+    // Non-simple custom header prevents cross-origin HTML form submissions.
+    char header[4], query[32], kind[8], body[24];
+    if (wifi_is_provisioning_active() ||
+        httpd_req_get_hdr_value_str(req, "X-Pool-Control", header, sizeof(header)) != ESP_OK ||
+        strcmp(header, "1") != 0 ||
+        httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+        httpd_query_key_value(query, "kind", kind, sizeof(kind)) != ESP_OK ||
+        (strcmp(kind, "ph") && strcmp(kind, "orp")) ||
+        req->content_len == 0 || req->content_len >= sizeof(body)) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return send_json(req, "{\\\"success\\\":false}");
+    }
+    int used = 0;
+    while (used < req->content_len) {
+        int n = httpd_req_recv(req, body + used, req->content_len - used);
+        if (n <= 0) return ESP_FAIL;
+        used += n;
+    }
+    bool ok = chlorinator_setpoint_send(strcmp(kind, "ph") == 0, body, used);
+    return send_json(req, ok ? "{\\\"success\\\":true}" : "{\\\"success\\\":false}");
+}
+static const httpd_uri_t chlor_target_uri = {
+    .uri = "/chlorinator/target", .method = HTTP_POST, .handler = chlor_target_post_handler
+};
+
 static const httpd_uri_t status_uri = {
     .uri = "/status",
     .method = HTTP_GET,
@@ -2880,6 +2920,7 @@ esp_err_t web_handlers_register(httpd_handle_t server)
     httpd_register_uri_handler(server, &scan_uri);
     httpd_register_uri_handler(server, &provision_uri);
     httpd_register_uri_handler(server, &status_uri);
+    httpd_register_uri_handler(server, &chlor_target_uri);
     httpd_register_uri_handler(server, &status_view_uri);
     httpd_register_uri_handler(server, &device_uri);
     httpd_register_uri_handler(server, &mqtt_config_get_uri);

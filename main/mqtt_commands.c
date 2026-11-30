@@ -618,6 +618,48 @@ static void handle_valve_command(int valve_num, const char *payload, int payload
 // Main Command Handler
 // ======================================================
 
+// Shared MQTT/HTTP control. Only enable after receiving a real Viron 0x1D
+// setpoint, and never update local state from the requested value.
+bool chlorinator_setpoint_send(bool ph, const char *data, int len)
+{
+    char buf[24], *end;
+    if (!data || len <= 0 || len >= (int)sizeof(buf) || memchr(data, '\\0', len)) return false;
+    memcpy(buf, data, len);
+    buf[len] = '\\0';
+    // Decimal input only; reject exponent, hex, NaN and arbitrary suffixes.
+    bool digit = false, dot = false;
+    for (int i = 0; i < len; i++) {
+        if (buf[i] >= '0' && buf[i] <= '9') digit = true;
+        else if (buf[i] == '.' && !dot) dot = true;
+        else return false;
+    }
+    if (!digit) return false;
+    double val = strtod(buf, &end) * (ph ? 10.0 : 1.0);
+    int lo = ph ? CHLOR_PH_REMOTE_MIN_TENTHS : CHLOR_ORP_MIN_MV;
+    int hi = ph ? CHLOR_PH_REMOTE_MAX_TENTHS : CHLOR_ORP_MAX_MV;
+    if (*end || !(val >= lo - 0.000001 && val <= hi + 0.000001)) return false;
+    unsigned n = (unsigned)(val + 0.5);
+    if (val - n > 0.000001 || n - val > 0.000001 ||
+        (!ph && n % CHLOR_ORP_STEP_MV)) return false;
+
+    bool ready = false;
+    if (s_pool_state_mutex && xSemaphoreTake(s_pool_state_mutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
+        ready = !s_pool_state.service_mode &&
+            (ph ? s_pool_state.viron_ph_setpoint_seen : s_pool_state.viron_orp_setpoint_seen);
+        xSemaphoreGive(s_pool_state_mutex);
+    }
+    if (!ready) return false;
+
+    uint8_t channel = ph ? 0x01 : 0x02;
+    uint8_t low = n & 0xff, high = n >> 8;
+    uint8_t cmd[] = {0x02, SELF_DEVICE_ID_HI, SELF_DEVICE_ID_LO, 0xff, 0xff,
+        0x80, 0x00, 0x1e, 0x0f, 0, channel, low, high,
+        (uint8_t)(channel + low + high), 0x03};
+    for (int i = 0; i < 9; i++) cmd[9] += cmd[i];
+    ESP_LOGI(TAG, "Request Viron %s setpoint: %u (wire units)", ph ? "pH" : "ORP", n);
+    return bus_send_bytes(cmd, sizeof(cmd)) == sizeof(cmd);
+}
+
 void mqtt_handle_command(const char *topic, int topic_len, const char *data, int data_len)
 {
     // esp-mqtt topics aren't NUL-terminated. Parse a terminated copy, so
@@ -652,7 +694,12 @@ void mqtt_handle_command(const char *topic, int topic_len, const char *data, int
     int cmd_topic_len = topic_len - prefix_len;
 
     // Parse command type
-    if (strncmp(cmd_topic, "channel/", 8) == 0 && cmd_topic_len > 12) {
+    if (strcmp(cmd_topic, "chlorinator/ph_setpoint/set") == 0 ||
+        strcmp(cmd_topic, "chlorinator/orp_setpoint/set") == 0) {
+        if (!chlorinator_setpoint_send(cmd_topic[12] == 'p', data, data_len))
+            ESP_LOGW(TAG, "Rejected or failed Viron setpoint command");
+    }
+    else if (strncmp(cmd_topic, "channel/", 8) == 0 && cmd_topic_len > 12) {
         // Extract channel number (formats: "channel/N/set", "channel/N/power/set",
         // "channel/N/mode/set")
         char *endptr;
