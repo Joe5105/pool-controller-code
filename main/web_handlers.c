@@ -2538,7 +2538,7 @@ static const char BLE_PAGE[] =
     "<dt>Consecutive failures</dt><dd id='bleFailures'>&mdash;</dd>"
     "<dt>Last BLE error</dt><dd id='bleError'>&mdash;</dd></dl></details>"
     "<p class='muted small mt-4'>Radio antenna and fallback information is on the <a href='/wifi'>WiFi page</a>.</p>"
-    "<p class='mt-4'><a href='/viron_trace.csv' download>Download Viron protocol correlation CSV</a></p>"
+    "<p class='mt-4'><a href='/ble?trace=1' download>Download Viron protocol correlation CSV</a></p>"
     "<p class='muted small'>Passive rolling history since boot, up to 768 events. No additional polling. Reboot clears history.</p></section>"
     "</div>"
     "<script>(function(){const el=id=>document.getElementById(id);let loaded=false,pending=false,loading=false,lastDevices='',hasScanned=false;"
@@ -2593,12 +2593,17 @@ static const char BLE_PAGE[] =
 
 static esp_err_t ble_page_get(httpd_req_t *req)
 {
+    // Reuse the known working Bluetooth endpoint. No additional URI slot
+    // and no file-system-like path required for the generated CSV.
+    char query[32], trace[8];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "trace", trace, sizeof(trace)) == ESP_OK &&
+        strcmp(trace, "1") == 0) {
+        ESP_LOGI(TAG, "Downloading Viron correlation trace");
+        return viron_trace_download(req);
+    }
     return send_static_page(req, "Bluetooth", PAGE_BLE, BLE_PAGE);
 }
-
-static const httpd_uri_t viron_trace_uri = {
-    .uri = "/viron_trace.csv", .method = HTTP_GET, .handler = viron_trace_download
-};
 
 static const httpd_uri_t ble_page_uri = {
     .uri = "/ble", .method = HTTP_GET, .handler = ble_page_get
@@ -2944,9 +2949,8 @@ esp_err_t web_handlers_register(httpd_handle_t server)
     httpd_register_uri_handler(server, &unknown_msgs_clear_uri);
     httpd_register_uri_handler(server, &unknown_msgs_view_uri);
     httpd_register_uri_handler(server, &log_view_uri);
-    httpd_register_uri_handler(server, &ble_page_uri);
-    esp_err_t trace_rc = httpd_register_uri_handler(server, &viron_trace_uri);
-    if (trace_rc != ESP_OK) ESP_LOGW(TAG, "Viron trace endpoint: %s", esp_err_to_name(trace_rc));
+    esp_err_t ble_page_rc = httpd_register_uri_handler(server, &ble_page_uri);
+    if (ble_page_rc != ESP_OK) ESP_LOGW(TAG, "Bluetooth page endpoint: %s", esp_err_to_name(ble_page_rc));
     ble_manager_register(server);
     web_log_register(server);                                 // /ws/log WebSocket
     httpd_register_uri_handler(server, &static_files_uri);  // /static/* wildcard
