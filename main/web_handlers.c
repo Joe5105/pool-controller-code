@@ -1,6 +1,7 @@
 #include "web_handlers.h"
 #include "ble_manager.h"
 #include "viron_ble.h"
+#include "viron_trace.h"
 #include "config.h"
 #include "wifi_provisioning.h"
 #include "pool_state.h"
@@ -2536,7 +2537,9 @@ static const char BLE_PAGE[] =
     "<dt>Minimum heap</dt><dd id='bleMin'>&mdash;</dd><dt>Largest block</dt><dd id='bleBlock'>&mdash;</dd>"
     "<dt>Consecutive failures</dt><dd id='bleFailures'>&mdash;</dd>"
     "<dt>Last BLE error</dt><dd id='bleError'>&mdash;</dd></dl></details>"
-    "<p class='muted small mt-4'>Radio antenna and fallback information is on the <a href='/wifi'>WiFi page</a>.</p></section>"
+    "<p class='muted small mt-4'>Radio antenna and fallback information is on the <a href='/wifi'>WiFi page</a>.</p>"
+    "<p class='mt-4'><a href='/viron_trace.csv' download>Download Viron protocol correlation CSV</a></p>"
+    "<p class='muted small'>Passive rolling history since boot, up to 768 events. No additional polling. Reboot clears history.</p></section>"
     "</div>"
     "<script>(function(){const el=id=>document.getElementById(id);let loaded=false,pending=false,loading=false,lastDevices='',hasScanned=false;"
     "const scan=el('bleScan'),save=el('vironSave'),read=el('vironRead'),addr=el('vironAddress'),typ=el('vironType'),code=el('vironCode'),pollSave=el('pollSave');"
@@ -2592,6 +2595,10 @@ static esp_err_t ble_page_get(httpd_req_t *req)
 {
     return send_static_page(req, "Bluetooth", PAGE_BLE, BLE_PAGE);
 }
+
+static const httpd_uri_t viron_trace_uri = {
+    .uri = "/viron_trace.csv", .method = HTTP_GET, .handler = viron_trace_download
+};
 
 static const httpd_uri_t ble_page_uri = {
     .uri = "/ble", .method = HTTP_GET, .handler = ble_page_get
@@ -2938,6 +2945,8 @@ esp_err_t web_handlers_register(httpd_handle_t server)
     httpd_register_uri_handler(server, &unknown_msgs_view_uri);
     httpd_register_uri_handler(server, &log_view_uri);
     httpd_register_uri_handler(server, &ble_page_uri);
+    esp_err_t trace_rc = httpd_register_uri_handler(server, &viron_trace_uri);
+    if (trace_rc != ESP_OK) ESP_LOGW(TAG, "Viron trace endpoint: %s", esp_err_to_name(trace_rc));
     ble_manager_register(server);
     web_log_register(server);                                 // /ws/log WebSocket
     httpd_register_uri_handler(server, &static_files_uri);  // /static/* wildcard
