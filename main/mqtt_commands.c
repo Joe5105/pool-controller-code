@@ -623,9 +623,9 @@ static void handle_valve_command(int valve_num, const char *payload, int payload
 bool chlorinator_setpoint_send(bool ph, const char *data, int len)
 {
     char buf[24], *end;
-    if (!data || len <= 0 || len >= (int)sizeof(buf) || memchr(data, '\\0', len)) return false;
+    if (!data || len <= 0 || len >= (int)sizeof(buf) || memchr(data, '\0', len)) return false;
     memcpy(buf, data, len);
-    buf[len] = '\\0';
+    buf[len] = '\0';
     // Decimal input only; reject exponent, hex, NaN and arbitrary suffixes.
     bool digit = false, dot = false;
     for (int i = 0; i < len; i++) {

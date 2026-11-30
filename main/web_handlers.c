@@ -343,8 +343,8 @@ static const char DASHBOARD_PAGE_BODY[] =
     "const ph=v=>v!=null?v.toFixed(1):v;"
     "if(c.ph_reading!=null||c.ph_setpoint!=null||c.orp_reading!=null||c.orp_setpoint!=null)"
     "h+='<div class=\"metrics\">'+met(ph(c.ph_reading),'','pH',ph(c.ph_setpoint))+met(c.orp_reading,'mV','ORP',c.orp_setpoint)+'</div>';"
-    "if(c.ph_control&&c.ph_setpoint!=null)r+=row('pH target control','<button type=\\\"button\\\" id=\\\"ph-target\\\">Set target</button>', 'Remote range 7.2–7.8');"
-    "if(c.orp_control&&c.orp_setpoint!=null)r+=row('ORP target control','<button type=\\\"button\\\" id=\\\"orp-target\\\">Set target</button>', '200–800 mV · device limits');"
+    "if(c.ph_control&&c.ph_setpoint!=null)r+=row('pH target control','<button type=\"button\" id=\"ph-target\">Set target</button>', 'Remote range 7.2–7.8');"
+    "if(c.orp_control&&c.orp_setpoint!=null)r+=row('ORP target control','<button type=\"button\" id=\"orp-target\">Set target</button>', '200–800 mV · device limits');"
     "const rng=(lo,hi,u)=>(lo!=null?lo+u:'—')+' – '+(hi!=null?hi+u:'—');"
     "if(c.ph_lowest!=null||c.ph_highest!=null)r+=row('pH range measured',rng(c.ph_lowest,c.ph_highest,''));"
     "if(c.orp_lowest!=null||c.orp_highest!=null)r+=row('ORP range measured',rng(c.orp_lowest,c.orp_highest,' mV'));"
@@ -2633,7 +2633,7 @@ static esp_err_t chlor_target_post_handler(httpd_req_t *req)
         (strcmp(kind, "ph") && strcmp(kind, "orp")) ||
         req->content_len == 0 || req->content_len >= sizeof(body)) {
         httpd_resp_set_status(req, "400 Bad Request");
-        return send_json(req, "{\\\"success\\\":false}");
+        return send_json(req, "{\"success\":false}");
     }
     int used = 0;
     while (used < req->content_len) {
@@ -2642,7 +2642,7 @@ static esp_err_t chlor_target_post_handler(httpd_req_t *req)
         used += n;
     }
     bool ok = chlorinator_setpoint_send(strcmp(kind, "ph") == 0, body, used);
-    return send_json(req, ok ? "{\\\"success\\\":true}" : "{\\\"success\\\":false}");
+    return send_json(req, ok ? "{\"success\":true}" : "{\"success\":false}");
 }
 static const httpd_uri_t chlor_target_uri = {
     .uri = "/chlorinator/target", .method = HTTP_POST, .handler = chlor_target_post_handler
