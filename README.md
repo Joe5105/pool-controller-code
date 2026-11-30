@@ -14,6 +14,13 @@ An ESP32-C6 daisy-chains into the Connect 10's RJ12 bus, decodes the traffic, an
 
 **Note** this is **not an official product** and does not come with support or any warranty and it is NOT connected to or supported by Fluidra.
 
+## About this fork
+
+This experimental branch builds on [Mark Lynch's original Pool Controller project](https://github.com/marklynch/pool-controller-code). The original project and its contributors deserve credit for the underlying firmware and protocol research.
+
+Development of the additional features and fixes on this branch is AI-assisted: ChatGPT generates and helps review code, documentation and protocol analyses. The repository owner directs development, performs physical hardware tests and controlled protocol experiments, and reports observed results. Automated build and host-test results are distinguished from hardware validation; new changes should be treated as experimental until tested on the device.
+
+
 ## Contents
 
 - [What It Does](#what-it-does)
