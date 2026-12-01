@@ -1,6 +1,8 @@
 #pragma once
 #include <stdint.h>
 #ifdef ESP_PLATFORM
+void viron_trace_event(unsigned action,unsigned phase,unsigned value);
+void viron_trace_stats(const uint8_t *stats);
 void viron_trace_bus(uint8_t cmd,const uint8_t *p,int len);
 void viron_trace_ble(const uint8_t *state,const uint8_t *stats,const uint8_t *settings,const uint8_t *setup,const uint8_t *caps);
 #include "esp_http_server.h"

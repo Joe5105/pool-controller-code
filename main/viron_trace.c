@@ -16,14 +16,14 @@ typedef struct {
 } trace_row_t;
 _Static_assert(sizeof(trace_row_t)==16,"trace row size");
 static trace_row_t rows[TRACE_CAP];
-static trace_row_t last[20];
-static bool seen[20];
+static trace_row_t last[21];
+static bool seen[21];
 static uint32_t total;
 static portMUX_TYPE trace_lock=portMUX_INITIALIZER_UNLOCKED;
 
 static void record(unsigned key,uint8_t kind,const uint8_t *p,unsigned n,unsigned min_period,unsigned heartbeat)
 {
-    if(key>=20||n>DATA_CAP||!n)return;
+    if(key>=21||n>DATA_CAP||!n)return;
     trace_row_t r={.sec=(uint32_t)(esp_timer_get_time()/1000000),.kind=kind,.len=n};
     memcpy(r.data,p,n);
     portENTER_CRITICAL(&trace_lock);
@@ -36,6 +36,16 @@ static void record(unsigned key,uint8_t kind,const uint8_t *p,unsigned n,unsigne
         seen[key]=true;
     }
     portEXIT_CRITICAL(&trace_lock);
+}
+void viron_trace_event(unsigned action,unsigned phase,unsigned value)
+{
+    uint8_t b[]={action,phase,value&255,(value>>8)&255};
+    record(18,0xf5,b,sizeof(b),0,0);
+}
+void viron_trace_stats(const uint8_t *stats)
+{
+    record(19,0xf6,stats,10,0,300);
+    record(20,0xf7,stats+10,10,0,300);
 }
 void viron_trace_bus(uint8_t cmd,const uint8_t *p,int len)
 {
@@ -78,7 +88,7 @@ esp_err_t viron_trace_download(httpd_req_t *req)
     httpd_resp_set_hdr(req,"Cache-Control","no-store");
     snprintf(line,sizeof(line),"# export_epoch=%lld,export_uptime_s=%lld,first_seq=%" PRIu32 ",end_seq=%" PRIu32 ",overwritten_before_export=%" PRIu32 "\n",(long long)time(NULL),(long long)(esp_timer_get_time()/1000000),start,end,start);
     if(httpd_resp_sendstr_chunk(req,line)!=ESP_OK)return ESP_FAIL;
-    if(httpd_resp_sendstr_chunk(req,"# bus CMD38=reg slot value, CMD12=status, CMD1D=setpoint, CMD1F=reading\n# BLE F0=mode speed flags info chlorine reversal_lo reversal_hi inhibit_status inhibit_lo inhibit_hi; F1/F2=setup, F3/F4=capabilities (first/second 10 bytes)\nsequence,uptime_s,source,kind_hex,payload_hex\n")!=ESP_OK)return ESP_FAIL;
+    if(httpd_resp_sendstr_chunk(req,"# bus CMD38=reg slot value, CMD12=status, CMD1D=setpoint, CMD1F=reading\n# BLE F0=mode speed flags info chlorine reversal_lo reversal_hi inhibit_status inhibit_lo inhibit_hi; F1/F2=setup, F3/F4=capabilities (first/second 10 bytes); F5=action (1=pH tenths,2=ORP mV,3=reset stats), phase (1=send,2=ATT ack,3=readback), value LE16; F6/F7=raw statistics\nsequence,uptime_s,source,kind_hex,payload_hex\n")!=ESP_OK)return ESP_FAIL;
     for(uint32_t seq=start;seq<end;++seq){
         trace_row_t r;
         portENTER_CRITICAL(&trace_lock);
