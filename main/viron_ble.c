@@ -1,5 +1,5 @@
 // Viron protocol adapted from pbutterworth/pychlorinator (MIT).
-// See third_party/pychlorinator-LICENSE.txt. No equipment control writes.
+// See third_party/pychlorinator-LICENSE.txt. Explicit verified setup writes.
 #include "viron_ble.h"
 #include "viron_trace.h"
 #include "freertos/FreeRTOS.h"
@@ -34,7 +34,13 @@ static int64_t next_poll_us;
 static const char *stage="Not configured";
 static int error;
 static uint16_t conn=BLE_HS_CONN_HANDLE_NONE,start,end,handle[N];
-static uint8_t key[16],auth_props;
+static uint8_t key[16],auth_props,setup_props;
+static uint16_t lighting[3];
+static const ble_uuid128_t lighting_ids[3]={VUUID(0,3),VUUID(2,3),VUUID(4,3)};
+static unsigned lighting_step;
+static unsigned write_kind,write_value; // 1=pH tenths, 2=ORP mV
+static uint8_t expected_setup[5];
+static const char *write_result="No command";
 static unsigned step;
 static const char *TAG="VIRON_BLE";
 static void status(const char *s,int e){portENTER_CRITICAL(&lock);stage=s;error=e;portEXIT_CRITICAL(&lock);}
@@ -47,6 +53,7 @@ static void finish(void){
     unsigned delay=poll_seconds;
     if(failures){delay*=1U<<(failures>3?3:failures);if(delay>300)delay=300;}
     next_poll_us=esp_timer_get_time()+(int64_t)delay*1000000;
+    if(write_kind){if(!success)write_result="Failed or unverified; read device before retry";write_kind=0;}
     busy=false;
     portEXIT_CRITICAL(&lock);
 }
@@ -96,6 +103,48 @@ static int decrypt(uint8_t d[20]){
     mbedtls_aes_free(&a);mbedtls_platform_zeroize(t,sizeof(t));return rc;
 }
 static void next_read(void);
+static int encrypt_setup(uint8_t d[20]){
+    uint8_t t[20];memcpy(t,d,20);for(int i=0;i<16;i++)t[i]^=key[i];
+    mbedtls_aes_context a;mbedtls_aes_init(&a);
+    int rc=mbedtls_aes_setkey_enc(&a,secret,128);
+    if(!rc)rc=mbedtls_aes_crypt_ecb(&a,MBEDTLS_AES_ENCRYPT,t,d);
+    if(!rc){memcpy(d+16,t+16,4);memcpy(t,d,20);rc=mbedtls_aes_crypt_ecb(&a,MBEDTLS_AES_ENCRYPT,t+4,d+4);}
+    mbedtls_aes_free(&a);mbedtls_platform_zeroize(t,sizeof(t));return rc;
+}
+static void setup_write(void);
+static int verify_setup_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_attr *a,void *arg){
+    (void)arg;if(ch!=conn)return 0;uint8_t d[20];
+    if(e->status||!a||!a->om||OS_MBUF_PKTLEN(a->om)!=20||os_mbuf_copydata(a->om,0,20,d)||decrypt(d)||memcmp(d,expected_setup,5)){failed("Setup readback mismatch",e->status?e->status:-5);return 0;}
+    memcpy(work.data[SETUP],d,20);work.timestamp=esp_timer_get_time();
+    portENTER_CRITICAL(&lock);sample=work;valid=true;write_result="Verified by BLE readback";stage="Setup write verified";error=0;portEXIT_CRITICAL(&lock);
+    success=true;viron_trace_ble(work.data[STATE],work.data[STATS],work.data[SETTINGS],work.data[SETUP],work.data[CAPS]);
+    if(ble_gap_terminate(conn,BLE_ERR_REM_USER_CONN_TERM)==BLE_HS_ENOTCONN)finish();return 0;
+}
+static int setup_write_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_attr *a,void *arg){
+    (void)a;(void)arg;if(ch!=conn)return 0;if(e->status){failed("Setup write",e->status);return 0;}
+    status("Verifying setup",0);int rc=ble_gattc_read(conn,handle[SETUP],verify_setup_cb,NULL);if(rc)failed("Setup readback",rc);return 0;
+}
+static int fresh_setup_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_attr *a,void *arg){
+    (void)arg;if(ch!=conn)return 0;uint8_t d[20];
+    if(e->status||!a||!a->om||OS_MBUF_PKTLEN(a->om)!=20||os_mbuf_copydata(a->om,0,20,d)||decrypt(d)){failed("Fresh setup read",e->status?e->status:-1);return 0;}
+    memcpy(work.data[SETUP],d,20);setup_write();return 0;
+}
+static int lighting_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_attr *a,void *arg){
+    (void)arg;if(ch!=conn)return 0;if(e->status||!a||!a->om){failed("Lighting authentication read",e->status?e->status:-1);return 0;}
+    int rc;if(++lighting_step<3)rc=ble_gattc_read(conn,lighting[lighting_step],lighting_cb,NULL);else rc=ble_gattc_read(conn,handle[SETUP],fresh_setup_cb,NULL);
+    if(rc)failed("Pre-write read",rc);return 0;
+}
+static void setup_write(void){
+    uint8_t *c=work.data[CAPS],*old=work.data[SETUP],d[20]={0};
+    if(old[0]>3||!(setup_props&BLE_GATT_CHR_PROP_WRITE)){failed("Setup write not supported",-6);return;}
+    if(write_kind==1){if(c[8]!=2||write_value<c[4]||write_value>c[5]||write_value<72||write_value>78){failed("pH outside allowed range",-7);return;}}
+    else if(write_kind==2){if(c[9]!=2||write_value<(unsigned)c[6]*10||write_value>(unsigned)c[7]*10||write_value<400||write_value>800){failed("ORP outside allowed range",-7);return;}}
+    else {failed("Invalid write kind",-7);return;}
+    memcpy(d,old,5);if(write_kind==1)d[1]=write_value;else{d[2]=write_value&255;d[3]=write_value>>8;}
+    memcpy(expected_setup,d,5);int rc=encrypt_setup(d);status("Writing setup",0);
+    if(!rc)rc=ble_gattc_write_flat(conn,handle[SETUP],d,20,setup_write_cb,NULL);
+    mbedtls_platform_zeroize(d,sizeof(d));if(rc)failed("Setup write start",rc);
+}
 static int auth_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_attr *a,void *arg){
     (void)a;(void)arg;if(ch!=conn)return 0;
     if(e->status){failed("Authentication write",e->status);return 0;}
@@ -141,6 +190,7 @@ static int read_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_at
     work.rssi_valid=ble_gap_conn_rssi(conn,&rssi)==0&&rssi!=127;
     work.rssi=rssi;
     work.timestamp=esp_timer_get_time();
+    if(write_kind){lighting_step=0;status("Preparing setup write",0);int rc=ble_gattc_read(conn,lighting[0],lighting_cb,NULL);if(rc)failed("Pre-write read",rc);return 0;}
     portENTER_CRITICAL(&lock);sample=work;valid=true;stage="Read successful";error=0;portEXIT_CRITICAL(&lock);
     viron_trace_ble(work.data[STATE],work.data[STATS],work.data[SETTINGS],work.data[SETUP],work.data[CAPS]);
     success=true;ESP_LOGI(TAG,"Read-only Viron telemetry received");
@@ -153,11 +203,13 @@ static void next_read(void){
 static int chr_cb(uint16_t ch,const struct ble_gatt_error *e,const struct ble_gatt_chr *c,void *arg){
     (void)arg;if(ch!=conn)return 0;
     if(e->status==0&&c){
-        for(int i=0;i<N;i++)if(!ble_uuid_cmp(&c->uuid.u,&ids[i].u)){handle[i]=c->val_handle;if(i==AUTH)auth_props=c->properties;}
+        for(int i=0;i<N;i++)if(!ble_uuid_cmp(&c->uuid.u,&ids[i].u)){handle[i]=c->val_handle;if(i==AUTH)auth_props=c->properties;if(i==SETUP)setup_props=c->properties;}
+        for(int i=0;i<3;i++)if(!ble_uuid_cmp(&c->uuid.u,&lighting_ids[i].u))lighting[i]=c->val_handle;
         return 0;
     }
     if(e->status!=BLE_HS_EDONE){failed("Characteristic discovery",e->status);return 0;}
     for(int i=0;i<N;i++)if(!handle[i]){failed("Missing Viron characteristic",i+1);return 0;}
+    if(write_kind)for(int i=0;i<3;i++)if(!lighting[i]){failed("Missing lighting authentication characteristic",i+1);return 0;}
     step=KEY;next_read();return 0;
 }
 static int svc_cb(uint16_t ch,const struct ble_gatt_error *e,const struct ble_gatt_svc *s,void *arg){
@@ -182,7 +234,7 @@ static int gap(struct ble_gap_event *e,void *arg){
 }
 static esp_err_t begin(uint8_t own){
     if(!configured()||viron_busy())return ESP_ERR_INVALID_STATE;
-    memset(handle,0,sizeof(handle));memset(&work,0,sizeof(work));start=end=0;auth_props=0;success=false;
+    memset(handle,0,sizeof(handle));memset(&work,0,sizeof(work));start=end=0;auth_props=setup_props=0;memset(lighting,0,sizeof(lighting));success=false;
     ble_addr_t peer={.type=cfg.type};memcpy(peer.val,cfg.addr,6);
     portENTER_CRITICAL(&lock);busy=true;stage="Connecting";error=0;portEXIT_CRITICAL(&lock);
     int rc=ble_gap_connect(own,&peer,10000,NULL,gap,NULL);
@@ -228,6 +280,7 @@ void viron_status(cJSON *root){
     sample_t snap;bool v,b,conf,enabled;unsigned interval,fail;int err;const char *s;uint8_t addr[6],type;
     portENTER_CRITICAL(&lock);snap=sample;v=valid;b=busy;conf=configured();enabled=poll_enabled;interval=poll_seconds;fail=failures;err=error;s=stage;type=cfg.type;memcpy(addr,cfg.addr,6);portEXIT_CRITICAL(&lock);
     cJSON *j=cJSON_AddObjectToObject(root,"viron");if(!j)return;
+    portENTER_CRITICAL(&lock);const char *wr=write_result;portEXIT_CRITICAL(&lock);cJSON_AddStringToObject(j,"write_result",wr);
     cJSON_AddBoolToObject(j,"configured",conf);cJSON_AddBoolToObject(j,"busy",b);cJSON_AddBoolToObject(j,"valid",v);
     cJSON_AddStringToObject(j,"stage",s);cJSON_AddNumberToObject(j,"error",err);
     cJSON_AddBoolToObject(j,"poll_enabled",enabled);cJSON_AddNumberToObject(j,"poll_seconds",interval);
@@ -243,6 +296,11 @@ void viron_status(cJSON *root){
     if(snap.rssi_valid)cJSON_AddNumberToObject(j,"rssi",snap.rssi);
     else cJSON_AddNullToObject(j,"rssi");
     cJSON_AddNumberToObject(j,"ph",st[6]/10.0);cJSON_AddNumberToObject(j,"ph_target",setup[1]/10.0);
+    const uint8_t *caps=snap.data[CAPS];
+    cJSON_AddBoolToObject(j,"ph_auto",caps[8]==2);cJSON_AddBoolToObject(j,"orp_auto",caps[9]==2);
+    cJSON_AddNumberToObject(j,"ph_min",caps[4]/10.0);cJSON_AddNumberToObject(j,"ph_max",caps[5]/10.0);
+    cJSON_AddNumberToObject(j,"orp_min_target",caps[6]*10);cJSON_AddNumberToObject(j,"orp_max_target",caps[7]*10);
+    cJSON_AddNumberToObject(j,"orp_target",u16(setup+2));
     cJSON_AddNumberToObject(j,"chlorine_status",st[7]);cJSON_AddNumberToObject(j,"info_message",st[3]);
     cJSON_AddStringToObject(j,"info_text",info_text(st[3]));
     cJSON_AddStringToObject(j,"chlorine_text",chlorine_text(st[7]));
@@ -272,6 +330,13 @@ esp_err_t viron_post(httpd_req_t *req,uint8_t own){
         if(cJSON_IsBool(enabled)&&cJSON_IsNumber(seconds)&&seconds->valueint>=10&&seconds->valueint<=300)
             rc=poll_config(cJSON_IsTrue(enabled),(unsigned)seconds->valueint);
     }else if(cJSON_IsString(action)&&!strcmp(action->valuestring,"read"))rc=begin(own);
+    else if(cJSON_IsString(action)&&(!strcmp(action->valuestring,"set_ph")||!strcmp(action->valuestring,"set_orp"))){
+        cJSON *v=cJSON_GetObjectItemCaseSensitive(j,"value");bool ph=!strcmp(action->valuestring,"set_ph");
+        if(cJSON_IsNumber(v)&&v->valuedouble==v->valueint&&((ph&&v->valueint>=72&&v->valueint<=78)||(!ph&&v->valueint>=400&&v->valueint<=800))&&configured()){
+            portENTER_CRITICAL(&lock);write_kind=ph?1:2;write_value=v->valueint;write_result="Pending verification";portEXIT_CRITICAL(&lock);
+            rc=begin(own);if(rc!=ESP_OK){portENTER_CRITICAL(&lock);write_kind=0;write_result="Could not start";portEXIT_CRITICAL(&lock);}
+        }
+    }
     cJSON_Delete(j);
     if(rc!=ESP_OK){httpd_resp_set_status(req,"400 Bad Request");return httpd_resp_sendstr(req,"Could not save/read; check device and access code");}
     return httpd_resp_sendstr(req,"OK");
