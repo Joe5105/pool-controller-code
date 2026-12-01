@@ -18,6 +18,7 @@
 #include "mqtt_discovery.h"
 #include "mqtt_publish.h"
 #include "mqtt_commands.h"
+#include "ble_manager.h"
 #include "firmware_update.h"
 #include "led_helper.h"
 
@@ -39,6 +40,20 @@ static char s_device_id[32] = {0};
 // Forward declarations
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data);
 static void publish_availability(bool online);
+static bool route_ble_setpoint(esp_mqtt_event_handle_t event){
+    char id[32],topic[96];mqtt_get_device_id(id,sizeof(id));
+    for(int i=0;i<2;i++){
+        bool ph=i==0;
+        int n=snprintf(topic,sizeof(topic),"pool/%s/ble/viron/%s_target/set",id,ph?"ph":"orp");
+        if(n>0&&n<(int)sizeof(topic)&&event->topic_len==n&&event->topic&&memcmp(topic,event->topic,n)==0){
+            if(event->current_data_offset!=0||event->total_data_len!=event->data_len||
+               !ble_manager_setpoint_command(ph,event->data,event->data_len))
+                ESP_LOGW(TAG,"BLE setpoint rejected (busy, stale, invalid or service mode)");
+            return true;
+        }
+    }
+    return false;
+}
 
 // ======================================================
 // Device ID Generation
@@ -212,6 +227,10 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
         esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
         snprintf(topic, sizeof(topic), "pool/%s/chlorinator/orp_setpoint/set", device_id);
         esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
+        snprintf(topic,sizeof(topic),"pool/%s/ble/viron/ph_target/set",device_id);
+        esp_mqtt_client_subscribe(s_mqtt_client,topic,0);
+        snprintf(topic,sizeof(topic),"pool/%s/ble/viron/orp_target/set",device_id);
+        esp_mqtt_client_subscribe(s_mqtt_client,topic,0);
 
         // Subscribe to the system baseline power config
         snprintf(topic, sizeof(topic), "pool/%s/system/power/set", device_id);
@@ -292,6 +311,8 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
                      event->topic_len, event->topic);
             break;
         }
+
+        if(route_ble_setpoint(event))break;
 
         // The firmware-update commands are device management, not pool bus
         // commands, so route them here rather than through mqtt_commands.c.

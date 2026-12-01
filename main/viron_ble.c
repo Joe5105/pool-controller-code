@@ -243,6 +243,21 @@ static esp_err_t begin(uint8_t own){
     if(rc){failed("Connection start",rc);return ESP_FAIL;}
     return ESP_OK;
 }
+esp_err_t viron_request_setpoint(uint8_t own,bool ph,unsigned value){
+    if((ph&&(value<72||value>78))||(!ph&&(value<400||value>800||value%10)))return ESP_ERR_INVALID_ARG;
+    portENTER_CRITICAL(&lock);
+    unsigned stale=poll_seconds*3>90?poll_seconds*3:90;
+    const uint8_t *c=sample.data[CAPS];
+    bool ready=configured()&&!busy&&valid&&(esp_timer_get_time()-sample.timestamp)<(int64_t)stale*1000000;
+    bool allowed=ph?(c[8]==2&&value>=c[4]&&value<=c[5]):(c[9]==2&&value>=(unsigned)c[6]*10&&value<=(unsigned)c[7]*10);
+    if(ready&&allowed){write_kind=ph?1:2;write_value=value;write_result="Pending verification";}
+    portEXIT_CRITICAL(&lock);
+    if(!ready)return ESP_ERR_INVALID_STATE;
+    if(!allowed)return ESP_ERR_INVALID_ARG;
+    esp_err_t rc=begin(own);
+    if(rc!=ESP_OK){portENTER_CRITICAL(&lock);write_kind=0;write_result="Could not start";portEXIT_CRITICAL(&lock);}
+    return rc;
+}
 void viron_poll(uint8_t own){
     portENTER_CRITICAL(&lock);
     bool due=configured()&&poll_enabled&&!busy&&esp_timer_get_time()>=next_poll_us;
@@ -334,10 +349,8 @@ esp_err_t viron_post(httpd_req_t *req,uint8_t own){
     }else if(cJSON_IsString(action)&&!strcmp(action->valuestring,"read"))rc=begin(own);
     else if(cJSON_IsString(action)&&(!strcmp(action->valuestring,"set_ph")||!strcmp(action->valuestring,"set_orp"))){
         cJSON *v=cJSON_GetObjectItemCaseSensitive(j,"value");bool ph=!strcmp(action->valuestring,"set_ph");
-        if(cJSON_IsNumber(v)&&v->valuedouble==v->valueint&&((ph&&v->valueint>=72&&v->valueint<=78)||(!ph&&v->valueint>=400&&v->valueint<=800))&&configured()){
-            portENTER_CRITICAL(&lock);write_kind=ph?1:2;write_value=v->valueint;write_result="Pending verification";portEXIT_CRITICAL(&lock);
-            rc=begin(own);if(rc!=ESP_OK){portENTER_CRITICAL(&lock);write_kind=0;write_result="Could not start";portEXIT_CRITICAL(&lock);}
-        }
+        if(cJSON_IsNumber(v)&&v->valuedouble==v->valueint&&v->valueint>=0)
+            rc=viron_request_setpoint(own,ph,(unsigned)v->valueint);
     }
     cJSON_Delete(j);
     if(rc!=ESP_OK){httpd_resp_set_status(req,"400 Bad Request");return httpd_resp_sendstr(req,"Could not save/read; check device and access code");}

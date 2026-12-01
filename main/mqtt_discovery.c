@@ -2280,6 +2280,44 @@ static const viron_entity_t viron_entities[]={
     {"acid_inhibit_text","BLE Acid dosing inhibit",NULL,NULL,false},
     {"acid_inhibit_minutes","BLE Acid inhibit remaining","min","duration",false},
 };
+static bool discover_viron_number(const char *id,const char *state,const char *availability,bool ph){
+    const char *key=ph?"ph_target":"orp_target";
+    char suffix[DEVICE_MAC_SUFFIX_LEN],uid[80],topic[192],command[128],bridge[96],tpl[96];
+    device_get_mac_suffix(suffix,sizeof(suffix));
+    snprintf(uid,sizeof(uid),DISCOVERY_ID_PREFIX "_%s_ble_viron_%s_control",suffix,key);
+    snprintf(topic,sizeof(topic),"homeassistant/number/%s/%s/config",id,uid);
+    snprintf(command,sizeof(command),"pool/%s/ble/viron/%s/set",id,key);
+    snprintf(bridge,sizeof(bridge),"pool/%s/availability",id);
+    snprintf(tpl,sizeof(tpl),"{{ value_json.%s }}",key);
+    cJSON *root=cJSON_CreateObject();if(!root)return false;
+    cJSON_AddStringToObject(root,"name",ph?"BLE pH Target Control":"BLE ORP Target Control");
+    cJSON_AddStringToObject(root,"icon",ph?"mdi:ph":"mdi:water-check");
+    cJSON_AddStringToObject(root,"state_topic",state);
+    cJSON_AddStringToObject(root,"command_topic",command);
+    cJSON_AddStringToObject(root,"value_template",tpl);
+    cJSON_AddBoolToObject(root,"optimistic",false);
+    cJSON_AddBoolToObject(root,"retain",false);
+    cJSON_AddStringToObject(root,"mode","box");
+    cJSON_AddNumberToObject(root,"min",ph?7.2:400);
+    cJSON_AddNumberToObject(root,"max",ph?7.8:800);
+    cJSON_AddNumberToObject(root,"step",ph?0.1:10);
+    if(!ph)cJSON_AddStringToObject(root,"unit_of_measurement","mV");
+    add_entity_ids(root,"number",suffix,uid,"ble_viron_%s_control",key);
+    cJSON *av=cJSON_AddArrayToObject(root,"availability");
+    cJSON *a=cJSON_CreateObject(),*b=cJSON_CreateObject(),*c=cJSON_CreateObject();
+    if(!av||!a||!b||!c){cJSON_Delete(a);cJSON_Delete(b);cJSON_Delete(c);cJSON_Delete(root);return false;}
+    cJSON_AddStringToObject(a,"topic",bridge);cJSON_AddItemToArray(av,a);
+    cJSON_AddStringToObject(b,"topic",availability);cJSON_AddItemToArray(av,b);
+    cJSON_AddStringToObject(c,"topic",state);
+    cJSON_AddStringToObject(c,"value_template",ph?"{{ 'online' if value_json.ph_auto else 'offline' }}":"{{ 'online' if value_json.orp_auto else 'offline' }}");
+    cJSON_AddItemToArray(av,c);
+    cJSON_AddStringToObject(root,"availability_mode","all");
+    cJSON_AddItemToObject(root,"device",build_device_cjson(id,suffix));
+    char *json=cJSON_PrintUnformatted(root);cJSON_Delete(root);
+    if(!json)return false;
+    esp_err_t rc=mqtt_publish(topic,json,1,true);cJSON_free(json);
+    return rc==ESP_OK;
+}
 static bool discover_viron(const char *id,const char *state,const char *availability,unsigned expire){
     char suffix[DEVICE_MAC_SUFFIX_LEN];device_get_mac_suffix(suffix,sizeof(suffix));
     char bridge[96];snprintf(bridge,sizeof(bridge),"pool/%s/availability",id);
@@ -2319,7 +2357,7 @@ static bool discover_viron(const char *id,const char *state,const char *availabi
         esp_err_t rc=mqtt_publish(topic,json,1,true);cJSON_free(json);
         if(rc!=ESP_OK)return false;
     }
-    return true;
+    return discover_viron_number(id,state,availability,true)&&discover_viron_number(id,state,availability,false);
 }
 void mqtt_publish_viron_ble(void){
     static bool discovered, online;
@@ -2354,6 +2392,11 @@ void mqtt_publish_viron_ble(void){
             const char *k=viron_entities[i].key;
             cJSON *value=cJSON_GetObjectItem(j,k);
             if(value)cJSON_AddItemToObject(out,k,cJSON_Duplicate(value,true));
+        }
+        const char *extra[]={"orp_target","ph_auto","orp_auto"};
+        for(unsigned i=0;i<sizeof(extra)/sizeof(extra[0]);i++){
+            cJSON *value=cJSON_GetObjectItem(j,extra[i]);
+            if(value)cJSON_AddItemToObject(out,extra[i],cJSON_Duplicate(value,true));
         }
         char *json=cJSON_PrintUnformatted(out);cJSON_Delete(out);
         if(json){
