@@ -144,7 +144,9 @@
 #define TCP_UART_BUFFER_SIZE           64     // UART read buffer for TCP bridge - large enough for typical bus messages
 #define TCP_BUFFER_SIZE                256     // TCP socket buffer size
 #define TCP_LINE_BUFFER_SIZE           512     // Line buffering for TCP bridge
-#define TCP_TASK_STACK_SIZE            8192    // TCP bridge task stack size
+// USB crash log (56dd7ee): stack protection fault in tcp_bridge during startup.
+// Allow headroom for bus decoding, MQTT publishing and nested log formatting.
+#define TCP_TASK_STACK_SIZE            12288   // TCP bridge task stack size (bytes)
 #define TCP_TASK_PRIORITY              5       // TCP bridge task priority
 
 // ======================================================
