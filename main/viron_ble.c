@@ -40,7 +40,9 @@ static const ble_uuid128_t action_id=VUUID(3,2);
 static uint16_t lighting[3];
 static const ble_uuid128_t lighting_ids[3]={VUUID(0,3),VUUID(2,3),VUUID(4,3)};
 static unsigned lighting_step;
-static unsigned write_kind,write_value; // 1=pH tenths, 2=ORP mV, 3=reset statistics
+static unsigned write_kind,write_value; // 1=pH, 2=ORP, 3=reset, 4=dismiss, 5=timed inhibit, 6=reversal
+static bool action_readback;
+static unsigned action_code(void){switch(write_kind){case 3:return 12;case 4:return 9;case 5:return 11;case 6:return 13;default:return 0;}}
 static uint8_t expected_setup[5];
 static const char *write_result="No command";
 static unsigned step;
@@ -114,29 +116,31 @@ static int encrypt_setup(uint8_t d[20]){
     mbedtls_aes_free(&a);mbedtls_platform_zeroize(t,sizeof(t));return rc;
 }
 static void setup_write(void);
-static int reset_stats_read_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_attr *a,void *arg){
-    (void)arg;if(ch!=conn)return 0;uint8_t d[20];
-    if(e->status||!a||!a->om||OS_MBUF_PKTLEN(a->om)!=20||os_mbuf_copydata(a->om,0,20,d)||decrypt(d)){failed("Statistics readback",e->status?e->status:-1);return 0;}
-    viron_trace_event(3,3,12);viron_trace_stats(d);
-    // Do not claim reset verification: which counters reset is device-specific.
-    memcpy(work.data[STATS],d,20);
-    portENTER_CRITICAL(&lock);sample=work;valid=true;write_result="Reset acknowledged; statistics read back (check counters)";stage="Statistics readback complete";error=0;portEXIT_CRITICAL(&lock);
-    success=true;if(ble_gap_terminate(conn,BLE_ERR_REM_USER_CONN_TERM)==BLE_HS_ENOTCONN)finish();
-    return 0;
-}
-static int reset_stats_write_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_attr *a,void *arg){
+static int maintenance_write_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_attr *a,void *arg){
     (void)a;(void)arg;if(ch!=conn)return 0;
-    if(e->status){failed("Reset statistics write",e->status);return 0;}
-    viron_trace_event(3,2,12);status("Reading statistics after reset",0);
-    int rc=ble_gattc_read(conn,handle[STATS],reset_stats_read_cb,NULL);if(rc)failed("Statistics readback start",rc);return 0;
+    if(e->status){failed("Maintenance action write",e->status);return 0;}
+    viron_trace_event(write_kind,2,write_value);
+    action_readback=true;step=STATE;next_read();return 0;
 }
-static void reset_stats_write(void){
-    if(!action_handle||!(action_props&BLE_GATT_CHR_PROP_WRITE)){failed("Statistics reset not supported",-6);return;}
-    // pychlorinator ChlorinatorAction: uint8 action, int32 LE period, 15 zero bytes.
-    uint8_t d[20]={12};
+static void maintenance_write(void){
+    unsigned code=action_code();
+    if(!code||!action_handle||!(action_props&BLE_GATT_CHR_PROP_WRITE)){failed("Maintenance action not supported",-6);return;}
+    if(write_kind==5&&(work.data[CAPS][8]!=2||work.data[SETTINGS][2]!=0)){
+        failed("Acid inhibit requires automatic pH and no existing inhibit",-7);return;
+    }
+    if(write_kind==6&&!(work.data[STATE][5]&32)){
+        failed("Reversal requires running cell",-7);return;
+    }
+    unsigned period=write_kind==5?write_value:0;
+    uint8_t d[20]={code,period&255,(period>>8)&255,0,0};
     int rc=encrypt_setup(d);
-    if(!rc){viron_trace_stats(work.data[STATS]);viron_trace_event(3,1,12);status("Writing statistics reset",0);rc=ble_gattc_write_flat(conn,action_handle,d,20,reset_stats_write_cb,NULL);}
-    mbedtls_platform_zeroize(d,sizeof(d));if(rc)failed("Reset statistics start",rc);
+    if(!rc){
+        viron_trace_ble(work.data[STATE],work.data[STATS],work.data[SETTINGS],work.data[SETUP],work.data[CAPS]);
+        viron_trace_stats(work.data[STATS]);viron_trace_event(write_kind,1,write_value);
+        status("Writing maintenance action",0);
+        rc=ble_gattc_write_flat(conn,action_handle,d,20,maintenance_write_cb,NULL);
+    }
+    mbedtls_platform_zeroize(d,sizeof(d));if(rc)failed("Maintenance action start",rc);
 }
 static int verify_setup_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_attr *a,void *arg){
     (void)arg;if(ch!=conn)return 0;uint8_t d[20];
@@ -154,7 +158,7 @@ static int setup_write_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_
 static int fresh_setup_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_attr *a,void *arg){
     (void)arg;if(ch!=conn)return 0;uint8_t d[20];
     if(e->status||!a||!a->om||OS_MBUF_PKTLEN(a->om)!=20||os_mbuf_copydata(a->om,0,20,d)||decrypt(d)){failed("Fresh setup read",e->status?e->status:-1);return 0;}
-    memcpy(work.data[SETUP],d,20);if(write_kind==3)reset_stats_write();else setup_write();return 0;
+    memcpy(work.data[SETUP],d,20);if(write_kind>=3)maintenance_write();else setup_write();return 0;
 }
 static int lighting_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_attr *a,void *arg){
     (void)arg;if(ch!=conn)return 0;if(e->status||!a||!a->om){failed("Lighting authentication read",e->status?e->status:-1);return 0;}
@@ -206,7 +210,7 @@ static int read_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_at
     }
     int rc=decrypt(data);
     if(rc){failed("Decrypt",rc);return 0;}
-    memcpy(work.data[step],data,20);mbedtls_platform_zeroize(data,sizeof(data));
+    viron_trace_raw_packet(step,data);memcpy(work.data[step],data,20);mbedtls_platform_zeroize(data,sizeof(data));
     if(++step<N){next_read();return 0;}
     // Plausibility checks; a successful ATT write alone does not prove authentication.
     uint8_t *s=work.data[STATE],*c=work.data[CAPS],*set=work.data[SETTINGS];
@@ -219,8 +223,15 @@ static int read_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_at
     work.rssi_valid=ble_gap_conn_rssi(conn,&rssi)==0&&rssi!=127;
     work.rssi=rssi;
     work.timestamp=esp_timer_get_time();
-    if(write_kind){lighting_step=0;status("Preparing setup write",0);int rc=ble_gattc_read(conn,lighting[0],lighting_cb,NULL);if(rc)failed("Pre-write read",rc);return 0;}
-    portENTER_CRITICAL(&lock);sample=work;valid=true;stage="Read successful";error=0;portEXIT_CRITICAL(&lock);
+    if(write_kind&&!action_readback){lighting_step=0;status("Preparing setup write",0);int rc=ble_gattc_read(conn,lighting[0],lighting_cb,NULL);if(rc)failed("Pre-write read",rc);return 0;}
+    const char *result=NULL;
+    if(action_readback){
+        viron_trace_event(write_kind,3,write_value);
+        if(write_kind==5)result=(set[2]==2&&((unsigned)set[0]|((unsigned)set[1]<<8))>0&&((unsigned)set[0]|((unsigned)set[1]<<8))<=write_value)?"Timed acid inhibit verified":"Action acknowledged; inhibit not yet confirmed";
+        else if(write_kind==4)result=s[3]==0?"No information message on readback":"Action acknowledged; message still present";
+        else result=write_kind==3?"Reset acknowledged; check statistics readback":"Reversal acknowledged; check cell and reversal count";
+    }
+    portENTER_CRITICAL(&lock);sample=work;valid=true;stage=action_readback?"Action readback complete":"Read successful";if(result)write_result=result;error=0;portEXIT_CRITICAL(&lock);
     viron_trace_ble(work.data[STATE],work.data[STATS],work.data[SETTINGS],work.data[SETUP],work.data[CAPS]);
     viron_trace_stats(work.data[STATS]);
     success=true;ESP_LOGI(TAG,"Read-only Viron telemetry received");
@@ -240,7 +251,7 @@ static int chr_cb(uint16_t ch,const struct ble_gatt_error *e,const struct ble_ga
     }
     if(e->status!=BLE_HS_EDONE){failed("Characteristic discovery",e->status);return 0;}
     for(int i=0;i<N;i++)if(!handle[i]){failed("Missing Viron characteristic",i+1);return 0;}
-    if(write_kind==3&&(!action_handle||!(action_props&BLE_GATT_CHR_PROP_WRITE))){failed("Statistics reset unavailable",-6);return 0;}
+    if(write_kind>=3&&(!action_handle||!(action_props&BLE_GATT_CHR_PROP_WRITE))){failed("Statistics reset unavailable",-6);return 0;}
     if(write_kind)for(int i=0;i<3;i++)if(!lighting[i]){failed("Missing lighting authentication characteristic",i+1);return 0;}
     step=KEY;next_read();return 0;
 }
@@ -266,7 +277,7 @@ static int gap(struct ble_gap_event *e,void *arg){
 }
 static esp_err_t begin(uint8_t own){
     if(!configured()||viron_busy())return ESP_ERR_INVALID_STATE;
-    memset(handle,0,sizeof(handle));memset(&work,0,sizeof(work));start=end=0;auth_props=setup_props=action_props=0;action_handle=0;memset(lighting,0,sizeof(lighting));success=false;
+    memset(handle,0,sizeof(handle));memset(&work,0,sizeof(work));start=end=0;auth_props=setup_props=action_props=0;action_handle=0;memset(lighting,0,sizeof(lighting));success=false;action_readback=false;
     ble_addr_t peer={.type=cfg.type};memcpy(peer.val,cfg.addr,6);
     portENTER_CRITICAL(&lock);busy=true;stage="Connecting";error=0;portEXIT_CRITICAL(&lock);
     int rc=ble_gap_connect(own,&peer,10000,NULL,gap,NULL);
@@ -288,11 +299,12 @@ esp_err_t viron_request_setpoint(uint8_t own,bool ph,unsigned value){
     if(rc!=ESP_OK){portENTER_CRITICAL(&lock);write_kind=0;write_result="Could not start";portEXIT_CRITICAL(&lock);}
     return rc;
 }
-static esp_err_t viron_request_reset_stats(uint8_t own){
+static esp_err_t viron_request_maintenance(uint8_t own,unsigned kind,unsigned value){
+    if(kind<3||kind>6||(kind==5&&(value<1||value>60)))return ESP_ERR_INVALID_ARG;
     portENTER_CRITICAL(&lock);
     unsigned stale=poll_seconds*3>90?poll_seconds*3:90;
     bool ready=configured()&&!busy&&valid&&(esp_timer_get_time()-sample.timestamp)<(int64_t)stale*1000000;
-    if(ready){write_kind=3;write_value=12;write_result="Reset pending; no automatic retry";}
+    if(ready){write_kind=kind;write_value=value;write_result="Action pending; no automatic retry";}
     portEXIT_CRITICAL(&lock);
     if(!ready)return ESP_ERR_INVALID_STATE;
     esp_err_t rc=begin(own);
@@ -339,6 +351,7 @@ void viron_status(cJSON *root){
     portENTER_CRITICAL(&lock);snap=sample;v=valid;b=busy;conf=configured();enabled=poll_enabled;interval=poll_seconds;fail=failures;err=error;s=stage;type=cfg.type;memcpy(addr,cfg.addr,6);portEXIT_CRITICAL(&lock);
     cJSON *j=cJSON_AddObjectToObject(root,"viron");if(!j)return;
     portENTER_CRITICAL(&lock);const char *wr=write_result;portEXIT_CRITICAL(&lock);cJSON_AddStringToObject(j,"write_result",wr);
+    cJSON_AddBoolToObject(j,"trace_raw",viron_trace_raw_enabled());
     cJSON_AddBoolToObject(j,"configured",conf);cJSON_AddBoolToObject(j,"busy",b);cJSON_AddBoolToObject(j,"valid",v);
     cJSON_AddStringToObject(j,"stage",s);cJSON_AddNumberToObject(j,"error",err);
     cJSON_AddBoolToObject(j,"poll_enabled",enabled);cJSON_AddNumberToObject(j,"poll_seconds",interval);
@@ -389,7 +402,16 @@ esp_err_t viron_post(httpd_req_t *req,uint8_t own){
             rc=poll_config(cJSON_IsTrue(enabled),(unsigned)seconds->valueint);
     }else if(cJSON_IsString(action)&&!strcmp(action->valuestring,"read"))rc=begin(own);
     else if(cJSON_IsString(action)&&!strcmp(action->valuestring,"reset_stats")){
-        if(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(j,"confirm")))rc=viron_request_reset_stats(own);
+        if(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(j,"confirm")))rc=viron_request_maintenance(own,3,12);
+    }else if(cJSON_IsString(action)&&!strcmp(action->valuestring,"dismiss_info")){
+        if(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(j,"confirm")))rc=viron_request_maintenance(own,4,9);
+    }else if(cJSON_IsString(action)&&!strcmp(action->valuestring,"reverse_cell")){
+        if(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(j,"confirm")))rc=viron_request_maintenance(own,6,13);
+    }else if(cJSON_IsString(action)&&!strcmp(action->valuestring,"inhibit_acid")){
+        cJSON *v=cJSON_GetObjectItemCaseSensitive(j,"minutes");
+        if(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(j,"confirm"))&&cJSON_IsNumber(v)&&v->valuedouble==v->valueint&&v->valueint>=1&&v->valueint<=60)rc=viron_request_maintenance(own,5,(unsigned)v->valueint);
+    }else if(cJSON_IsString(action)&&!strcmp(action->valuestring,"trace_raw")){
+        cJSON *v=cJSON_GetObjectItemCaseSensitive(j,"enabled");if(cJSON_IsBool(v)){viron_trace_set_raw(cJSON_IsTrue(v));rc=ESP_OK;}
     }else if(cJSON_IsString(action)&&(!strcmp(action->valuestring,"set_ph")||!strcmp(action->valuestring,"set_orp"))){
         cJSON *v=cJSON_GetObjectItemCaseSensitive(j,"value");bool ph=!strcmp(action->valuestring,"set_ph");
         if(cJSON_IsNumber(v)&&v->valuedouble==v->valueint&&v->valueint>=0)
