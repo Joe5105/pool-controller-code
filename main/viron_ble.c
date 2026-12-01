@@ -118,7 +118,8 @@ static int verify_setup_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble
     memcpy(work.data[SETUP],d,20);work.timestamp=esp_timer_get_time();
     portENTER_CRITICAL(&lock);sample=work;valid=true;write_result="Verified by BLE readback";stage="Setup write verified";error=0;portEXIT_CRITICAL(&lock);
     success=true;viron_trace_ble(work.data[STATE],work.data[STATS],work.data[SETTINGS],work.data[SETUP],work.data[CAPS]);
-    if(ble_gap_terminate(conn,BLE_ERR_REM_USER_CONN_TERM)==BLE_HS_ENOTCONN)finish();return 0;
+    if(ble_gap_terminate(conn,BLE_ERR_REM_USER_CONN_TERM)==BLE_HS_ENOTCONN){finish();}
+    return 0;
 }
 static int setup_write_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_attr *a,void *arg){
     (void)a;(void)arg;if(ch!=conn)return 0;if(e->status){failed("Setup write",e->status);return 0;}
@@ -132,7 +133,8 @@ static int fresh_setup_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_
 static int lighting_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_attr *a,void *arg){
     (void)arg;if(ch!=conn)return 0;if(e->status||!a||!a->om){failed("Lighting authentication read",e->status?e->status:-1);return 0;}
     int rc;if(++lighting_step<3)rc=ble_gattc_read(conn,lighting[lighting_step],lighting_cb,NULL);else rc=ble_gattc_read(conn,handle[SETUP],fresh_setup_cb,NULL);
-    if(rc)failed("Pre-write read",rc);return 0;
+    if(rc){failed("Pre-write read",rc);}
+    return 0;
 }
 static void setup_write(void){
     uint8_t *c=work.data[CAPS],*old=work.data[SETUP],d[20]={0};
