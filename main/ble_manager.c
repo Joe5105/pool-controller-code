@@ -66,6 +66,7 @@ static void mqtt_task(void *arg)
     (void)arg;
     for (;;) {
         mqtt_publish_viron_ble();
+        mqtt_publish_dolphin_ble();
         vTaskDelay(pdMS_TO_TICKS(2000));
     }
 }
@@ -338,6 +339,13 @@ static esp_err_t scan_or_dolphin(httpd_req_t *req){
         else if(!strcmp(action,"poll_on"))rc=dolphin_set_poll(true);
         else if(!strcmp(action,"poll_off"))rc=dolphin_set_poll(false);
         else if(!strcmp(action,"read"))rc=dolphin_read_saved(own);
+        else if(!strcmp(action,"start")||!strcmp(action,"stop")){
+            bool safe=false;
+            if(s_pool_state_mutex&&xSemaphoreTake(s_pool_state_mutex,0)==pdTRUE){
+                safe=!s_pool_state.service_mode;xSemaphoreGive(s_pool_state_mutex);
+            }
+            rc=safe?dolphin_control(own,!strcmp(action,"start")):BLE_HS_EBUSY;
+        }
         else {httpd_resp_set_status(req,"400 Bad Request");return httpd_resp_sendstr(req,"Unknown Dolphin action");}
         if(rc){httpd_resp_set_status(req,"503 Service Unavailable");return httpd_resp_sendstr(req,"Dolphin action failed; retry");}
         return httpd_resp_sendstr(req,"Dolphin action accepted");

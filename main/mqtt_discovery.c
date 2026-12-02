@@ -1,5 +1,6 @@
 #include "mqtt_discovery.h"
 #include "viron_telemetry.h"
+#include "dolphin_ble.h"
 #include "config.h"
 #include "mqtt_poolclient.h"
 #include "message_decoder.h"
@@ -2410,5 +2411,88 @@ void mqtt_publish_viron_ble(void){
     // no new sample has arrived in the meantime.
     if(fresh&&last_sample==seq&&seq!=0&&!online&&mqtt_publish(av,"online",1,true)==ESP_OK)online=true;
     if(!fresh&&online&&mqtt_publish(av,"offline",1,true)==ESP_OK)online=false;
+    cJSON_Delete(root);
+}
+
+/* Dolphin telemetry is read-only in MQTT for the initial motor-control trial.
+ * Use the local web page for explicit supervised start/stop testing. */
+static const viron_entity_t dolphin_entities[]={
+    {"robot_text","Dolphin Robot state",NULL,NULL,false},
+    {"power_text","Dolphin Power supply",NULL,NULL,false},
+    {"mode_text","Dolphin Cleaning mode",NULL,NULL,false},
+    {"filter_percent","Dolphin Filter fullness","%",NULL,false},
+    {"filter_text","Dolphin Filter status",NULL,NULL,false},
+    {"cycle_minutes","Dolphin Configured cycle","min","duration",false},
+    {"rssi","Dolphin Bluetooth signal","dBm","signal_strength",false},
+};
+static bool discover_dolphin(const char *id,const char *state,const char *availability){
+    char suffix[DEVICE_MAC_SUFFIX_LEN],bridge[96];
+    device_get_mac_suffix(suffix,sizeof(suffix));
+    snprintf(bridge,sizeof(bridge),"pool/%s/availability",id);
+    for(unsigned i=0;i<sizeof(dolphin_entities)/sizeof(dolphin_entities[0]);i++){
+        const viron_entity_t *e=&dolphin_entities[i];
+        char uid[80],topic[192],tpl[96];
+        snprintf(uid,sizeof(uid),DISCOVERY_ID_PREFIX "_%s_ble_dolphin_%s",suffix,e->key);
+        snprintf(topic,sizeof(topic),"homeassistant/sensor/%s/%s/config",id,uid);
+        snprintf(tpl,sizeof(tpl),"{{ value_json.%s | default(none) }}",e->key);
+        cJSON *root=cJSON_CreateObject();if(!root)return false;
+        cJSON_AddStringToObject(root,"name",e->name);
+        cJSON_AddStringToObject(root,"state_topic",state);
+        cJSON_AddStringToObject(root,"value_template",tpl);
+        if(e->unit)cJSON_AddStringToObject(root,"unit_of_measurement",e->unit);
+        if(e->cls)cJSON_AddStringToObject(root,"device_class",e->cls);
+        if(!strcmp(e->key,"rssi")){
+            cJSON_AddStringToObject(root,"state_class","measurement");
+            cJSON_AddStringToObject(root,"entity_category","diagnostic");
+        }
+        cJSON_AddNumberToObject(root,"expire_after",180);
+        add_entity_ids(root,"sensor",suffix,uid,"ble_dolphin_%s",e->key);
+        cJSON *av=cJSON_AddArrayToObject(root,"availability");
+        cJSON *a=cJSON_CreateObject(),*b=cJSON_CreateObject();
+        if(!av||!a||!b){cJSON_Delete(a);cJSON_Delete(b);cJSON_Delete(root);return false;}
+        cJSON_AddStringToObject(a,"topic",bridge);cJSON_AddItemToArray(av,a);
+        cJSON_AddStringToObject(b,"topic",availability);cJSON_AddItemToArray(av,b);
+        cJSON_AddStringToObject(root,"availability_mode","all");
+        cJSON_AddItemToObject(root,"device",build_device_cjson(id,suffix));
+        char *json=cJSON_PrintUnformatted(root);cJSON_Delete(root);
+        if(!json)return false;
+        esp_err_t rc=mqtt_publish(topic,json,1,true);cJSON_free(json);
+        if(rc!=ESP_OK)return false;
+    }
+    return true;
+}
+void mqtt_publish_dolphin_ble(void){
+    static bool discovered,online;
+    static unsigned retry;
+    static double last_sample;
+    if(!mqtt_client_is_connected()){discovered=false;online=false;last_sample=0;retry=0;return;}
+    cJSON *root=cJSON_CreateObject();if(!root)return;
+    dolphin_status(root);
+    cJSON *j=cJSON_GetObjectItem(root,"dolphin");
+    if(!cJSON_IsTrue(cJSON_GetObjectItem(j,"configured"))){cJSON_Delete(root);return;}
+    char id[32],state[96],av[96];mqtt_get_device_id(id,sizeof(id));
+    snprintf(state,sizeof(state),"pool/%s/ble/dolphin/state",id);
+    snprintf(av,sizeof(av),"pool/%s/ble/dolphin/availability",id);
+    bool fresh=cJSON_IsTrue(cJSON_GetObjectItem(j,"fresh"))&&cJSON_IsTrue(cJSON_GetObjectItem(j,"saved_match"));
+    if(!discovered){
+        if(retry){--retry;cJSON_Delete(root);return;}
+        if(mqtt_publish(av,"offline",1,true)!=ESP_OK||!discover_dolphin(id,state,av)){
+            retry=5;cJSON_Delete(root);return;
+        }
+        discovered=true;online=false;last_sample=0;
+    }
+    double seq=cJSON_GetNumberValue(cJSON_GetObjectItem(j,"sample_id"));
+    if(fresh&&seq&&seq!=last_sample){
+        cJSON *out=cJSON_CreateObject();if(!out){cJSON_Delete(root);return;}
+        for(unsigned i=0;i<sizeof(dolphin_entities)/sizeof(dolphin_entities[0]);i++){
+            const char *key=dolphin_entities[i].key;
+            cJSON *value=cJSON_GetObjectItem(j,key);
+            if(value)cJSON_AddItemToObject(out,key,cJSON_Duplicate(value,true));
+        }
+        char *json=cJSON_PrintUnformatted(out);cJSON_Delete(out);
+        if(json){if(mqtt_publish(state,json,1,false)==ESP_OK)last_sample=seq;cJSON_free(json);}
+    }
+    if(fresh&&seq&&last_sample==seq&&!online&&mqtt_publish(av,"online",1,true)==ESP_OK)online=true;
+    if(!fresh&&online&&mqtt_publish(av,"offline",1,true)==ESP_OK){online=false;last_sample=0;}
     cJSON_Delete(root);
 }

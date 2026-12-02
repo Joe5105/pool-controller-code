@@ -16,3 +16,5 @@ esp_err_t dolphin_save_last(void);
 esp_err_t dolphin_set_poll(bool enable);
 int dolphin_read_saved(uint8_t own);
 void dolphin_poll(uint8_t own);
+
+int dolphin_control(uint8_t own,bool on);

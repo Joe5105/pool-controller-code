@@ -1,7 +1,7 @@
 // Experimental, manually initiated read-only Dolphin Plus IoT probe.
 // Protocol reference: randrcomputers/ha-maytronics-dolphin-plus, protocol.py
 // and protocols/ble_iot_protocol.json (system_status: FFF8 / 07).
-// No motor, cycle, schedule or persistent configuration commands.
+// Explicit start/stop only; no steering, cycle or schedule changes.
 #include "dolphin_ble.h"
 #include "host/ble_gap.h"
 #include "host/ble_gatt.h"
@@ -33,6 +33,12 @@ static ble_addr_t active_peer, sample_peer;
 static bool session_ok;
 static int64_t sample_us, next_poll_us;
 static unsigned failures;
+static uint8_t command_kind; // 0=status, 1=start, 2=stop
+static bool command_sent;
+static const char *command_result="No command";
+static int8_t sample_rssi;
+static bool sample_rssi_valid;
+static int begin(uint8_t own,const ble_addr_t *peer,uint8_t kind);
 static bool same_peer(const ble_addr_t *a,const ble_addr_t *b){
     return a->type==b->type&&!memcmp(a->val,b->val,6);
 }
@@ -90,6 +96,17 @@ int dolphin_read_saved(uint8_t own){
     memcpy(peer.val,c.addr,6);
     return dolphin_probe(own,&peer);
 }
+int dolphin_control(uint8_t own,bool on){
+    portENTER_CRITICAL(&lock);
+    dolphin_cfg_t c=cfg;
+    bool match=c.version==1&&c.type==sample_peer.type&&!memcmp(c.addr,sample_peer.val,6);
+    bool ready=match&&!busy&&valid&&session_ok&&esp_timer_get_time()-sample_us<=180000000;
+    bool allowed=on?status_bytes[1]==0:(status_bytes[1]==1||status_bytes[1]==5);
+    portEXIT_CRITICAL(&lock);
+    if(!ready||!allowed)return BLE_HS_EINVAL;
+    ble_addr_t peer={.type=c.type};memcpy(peer.val,c.addr,6);
+    return begin(own,&peer,on?1:2);
+}
 void dolphin_poll(uint8_t own){
     portENTER_CRITICAL(&lock);
     bool due=cfg.version==1&&cfg.enabled&&!busy&&esp_timer_get_time()>=next_poll_us;
@@ -114,6 +131,7 @@ static void finish(void) {
     ble_npl_callout_stop(&send_co);
     conn=BLE_HS_CONN_HANDLE_NONE;
     portENTER_CRITICAL(&lock);
+    if(command_kind&&!session_ok)command_result=command_sent?"Command sent; result unverified":"Command not sent";
     if(session_ok)failures=0;else if(failures<3)failures++;
     unsigned delay=session_ok?60:(60U<<failures);
     if(delay>300)delay=300;
@@ -173,17 +191,28 @@ void dolphin_init(void) {
 static void send_cb(struct ble_npl_event *ev) {
     (void)ev;
     if (!dolphin_busy()||closing||sent||!local_sub||!remote_sub||conn==BLE_HS_CONN_HANDLE_NONE) return;
+    // 0x06 startup and 0x05 shutdown, same FFF8 destination and
+    // additive checksum as the verified status request. Send only once.
+    const char *payload=query;
+    bool motor=command_kind&&!command_sent;
+    if(motor)payload=command_kind==1?"03:ab03fff806000002ab":"03:ab03fff805000002aa";
     if (ble_att_mtu(conn)<sizeof(query)+2) { fail("ATT MTU too small for status request",BLE_HS_EMSGSIZE); return; }
-    struct os_mbuf *om=ble_hs_mbuf_from_flat(query,sizeof(query)-1);
+    struct os_mbuf *om=ble_hs_mbuf_from_flat(payload,strlen(payload));
     if (!om) { fail("Status request allocation",BLE_HS_ENOMEM); return; }
-    sent=true;
-    set_stage("Waiting for status response",0);
+    if(!motor)sent=true;
+    set_stage(motor?"Sending explicit motor command":"Waiting for status response",0);
     int rc=ble_gatts_notify_custom(conn,local_val,om);
     if (rc) { fail("Status notify",rc); return; }
-    ESP_LOGI(TAG,"TX %s",query);
+    ESP_LOGI(TAG,"TX %s",payload);
+    if(motor){
+        command_sent=true;
+        portENTER_CRITICAL(&lock);command_result="Sent; awaiting status readback";portEXIT_CRITICAL(&lock);
+        // Never resend a motor command automatically. Query after settling.
+        ble_npl_callout_reset(&send_co,ble_npl_time_ms_to_ticks32(2000));
+    }
 }
 static void maybe_send(void) {
-    if (local_sub&&remote_sub&&!sent&&!closing) {
+    if (local_sub&&remote_sub&&!sent&&!closing&&!command_sent) {
         set_stage("Both notification subscriptions ready",0);
         ble_npl_callout_reset(&send_co,ble_npl_time_ms_to_ticks32(250));
     }
@@ -229,8 +258,15 @@ static void receive(const uint8_t *buf,size_t n) {
         if(!ok){ESP_LOGW(TAG,"Unverified status frame; retaining raw data");continue;}
         // Wire layout: ACK, motor state, power supply state, filter,
         // cleaning mode, configured cycle duration (big endian).
+        int8_t rssi=127;
+        bool have_rssi=ble_gap_conn_rssi(conn,&rssi)==0&&rssi!=127;
         portENTER_CRITICAL(&lock);
         memcpy(status_bytes,frame+8,sizeof(status_bytes));
+        sample_rssi=rssi;sample_rssi_valid=have_rssi;
+        if(command_kind){
+            bool matched=command_kind==1?(status_bytes[1]==1||status_bytes[1]==5):status_bytes[1]==0;
+            command_result=matched?"Requested power state confirmed":"Readback differs; check robot before retry";
+        }
         valid=true; session_ok=true; sample_peer=active_peer; sample_us=esp_timer_get_time();
         stage="Checksum-verified status response"; error=0;
         portEXIT_CRITICAL(&lock);
@@ -306,11 +342,13 @@ static int gap(struct ble_gap_event *e,void *arg) {
     }
     return 0;
 }
-int dolphin_probe(uint8_t own,const ble_addr_t *peer){
+int dolphin_probe(uint8_t own,const ble_addr_t *peer){return begin(own,peer,0);}
+static int begin(uint8_t own,const ble_addr_t *peer,uint8_t kind){
     if(!registered||!local_val||dolphin_busy())return BLE_HS_EBUSY;
     local_sub=remote_sub=sent=closing=false;start=end=remote_val=cccd=0;rx_len=0;
     portENTER_CRITICAL(&lock);
-    active_peer=*peer;
+    active_peer=*peer;command_kind=kind;command_sent=false;
+    if(kind)command_result="Command pending";
     if(!same_peer(&sample_peer,peer))valid=false;
     session_ok=false;
     busy=true;raw_len=0;raw[0]=0;chunks=0;stage="Connecting";error=0;
@@ -324,11 +362,12 @@ void dolphin_reset(int reason){
     if(dolphin_busy()){set_stage("BLE host reset",reason);finish();}
 }
 void dolphin_status(cJSON *root){
-    bool b,v,ok;const char *s;int err;unsigned n,failed;int64_t ts;
+    bool b,v,ok,have_rssi,cmd_in_flight;const char *s,*result;int err;unsigned n,failed;int64_t ts;int8_t rssi;
     dolphin_cfg_t c;ble_addr_t peer;char captured[512];uint8_t data[6];
     portENTER_CRITICAL(&lock);
     b=busy;v=valid;ok=session_ok;s=stage;err=error;n=chunks;failed=failures;ts=sample_us;c=cfg;peer=sample_peer;
     memcpy(captured,raw,sizeof(captured));memcpy(data,status_bytes,sizeof(data));
+    result=command_result;rssi=sample_rssi;have_rssi=sample_rssi_valid;cmd_in_flight=command_kind!=0;
     portEXIT_CRITICAL(&lock);
     cJSON *d=cJSON_AddObjectToObject(root,"dolphin");if(!d)return;
     cJSON_AddBoolToObject(d,"available",registered&&local_val!=0);
@@ -339,15 +378,32 @@ void dolphin_status(cJSON *root){
     if(c.version==1){char mac[18];format_mac(c.addr,mac);cJSON_AddStringToObject(d,"address",mac);}
     bool saved_match=c.version==1&&c.type==peer.type&&!memcmp(c.addr,peer.val,6);
     cJSON_AddBoolToObject(d,"can_save",v&&ok&&!b&&!saved_match);
+    cJSON_AddBoolToObject(d,"saved_match",saved_match);
+    cJSON_AddStringToObject(d,"command_result",result);
+    if(v&&have_rssi)cJSON_AddNumberToObject(d,"rssi",rssi);
     if(v){
         char mac[18];format_mac(peer.val,mac);cJSON_AddStringToObject(d,"sample_address",mac);
         int64_t age=(esp_timer_get_time()-ts)/1000000;
         cJSON_AddNumberToObject(d,"age_seconds",age);
-        cJSON_AddBoolToObject(d,"fresh",age<=180&&(ok||b));
+        cJSON_AddNumberToObject(d,"sample_id",ts);
+        bool ready=saved_match&&ok&&!b&&age<=180;
+        cJSON_AddBoolToObject(d,"can_start",ready&&data[1]==0);
+        cJSON_AddBoolToObject(d,"can_stop",ready&&(data[1]==1||data[1]==5));
+        cJSON_AddBoolToObject(d,"fresh",age<=180&&(ok||(b&&!cmd_in_flight)));
     }
     cJSON_AddStringToObject(d,"stage",s);cJSON_AddNumberToObject(d,"error",err);
     cJSON_AddNumberToObject(d,"notifications",n);cJSON_AddStringToObject(d,"raw",captured);
     if(v){cJSON_AddNumberToObject(d,"motor_state",data[0]);cJSON_AddNumberToObject(d,"power_state",data[1]);
         cJSON_AddNumberToObject(d,"filter_raw",data[2]);cJSON_AddNumberToObject(d,"cleaning_mode",data[3]);
-        cJSON_AddNumberToObject(d,"cycle_minutes",((unsigned)data[4]<<8)|data[5]);}
+        cJSON_AddNumberToObject(d,"cycle_minutes",((unsigned)data[4]<<8)|data[5]);
+        static const char *const motor[]={"Init","Mapping","Scanning","Recovery","Finished","Fault","Programming","Not connected"};
+        static const char *const power[]={"Off","On","Weekly hold","Delay hold","Programming","Cleaning","Sleep"};
+        static const char *const modes[]={NULL,"Regular","Fast","Cove","Floor","Waterline","Ultra","Spot","Wall","Tic-tac","Custom","Pick-up",NULL,NULL,NULL,"Stairs"};
+        cJSON_AddStringToObject(d,"robot_text",data[0]<8?motor[data[0]]:"Unknown");
+        cJSON_AddStringToObject(d,"power_text",data[1]<7?power[data[1]]:"Unknown");
+        cJSON_AddStringToObject(d,"mode_text",data[3]<16&&modes[data[3]]?modes[data[3]]:"Unknown");
+        if(data[2]<=100)cJSON_AddNumberToObject(d,"filter_percent",data[2]);
+        else cJSON_AddNullToObject(d,"filter_percent");
+        cJSON_AddStringToObject(d,"filter_text",data[2]<=100?"Reported":data[2]==101?"Sensor fault":data[2]==102?"Not available":"Unknown");
+    }
 }
