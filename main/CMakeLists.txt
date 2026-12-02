@@ -2,6 +2,7 @@ idf_component_register(
     SRCS
         "main.c"
         "ble_manager.c"
+        "dolphin_ble.c"
         "viron_ble.c"
         "viron_trace.c"
         "bus.c"

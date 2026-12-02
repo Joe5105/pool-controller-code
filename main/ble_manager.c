@@ -1,5 +1,6 @@
 #include "ble_manager.h"
 #include "viron_ble.h"
+#include "dolphin_ble.h"
 #include "wifi_provisioning.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -49,7 +50,7 @@ static void poll_task(void *arg)
             bool ready=s_ready&&!s_scanning;
             uint8_t own=s_own_addr_type;
             portEXIT_CRITICAL(&s_lock);
-            if(ready&&!wifi_is_provisioning_active()) viron_poll(own);
+            if(ready&&!dolphin_busy()&&!wifi_is_provisioning_active()) viron_poll(own);
             xSemaphoreGive(s_op_mutex);
         }
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -127,6 +128,7 @@ static void on_reset(int reason)
     s_error = reason;
     portEXIT_CRITICAL(&s_lock);
     viron_reset(reason);
+    dolphin_reset(reason);
     ESP_LOGW(TAG, "BLE host reset: %d", reason);
 }
 
@@ -162,6 +164,7 @@ void ble_manager_init(void)
         ESP_LOGW(TAG, "BLE unavailable: %s; bus stays running", esp_err_to_name(err));
         return;
     }
+    dolphin_init();
     ble_hs_cfg.reset_cb = on_reset;
     ble_hs_cfg.sync_cb = on_sync;
     nimble_port_freertos_init(host_task);
@@ -178,7 +181,7 @@ static esp_err_t scan_post_inner(httpd_req_t *req)
         return httpd_resp_sendstr(req, "Connect to normal Wi-Fi before scanning");
     }
     portENTER_CRITICAL(&s_lock);
-    bool available = s_ready && !s_scanning && !viron_busy();
+    bool available = s_ready && !s_scanning && !viron_busy() && !dolphin_busy();
     uint8_t own_type = s_own_addr_type;
     if (available) {
         s_count = 0;
@@ -246,6 +249,7 @@ static esp_err_t status_get(httpd_req_t *req)
     cJSON_AddStringToObject(root,"antenna",wifi_antenna_external()?"External":"Internal");
     cJSON_AddNumberToObject(root,"antenna_fallbacks",wifi_antenna_fallback_count());
     viron_status(root);
+    dolphin_status(root);
     char *json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!json) return ESP_ERR_NO_MEM;
@@ -262,7 +266,7 @@ static esp_err_t viron_handler_inner(httpd_req_t *req)
     bool ready = s_ready && !s_scanning;
     uint8_t own = s_own_addr_type;
     portEXIT_CRITICAL(&s_lock);
-    if (!ready || !wifi_is_connected() || wifi_is_provisioning_active()) {
+    if (!ready || dolphin_busy() || !wifi_is_connected() || wifi_is_provisioning_active()) {
         httpd_resp_set_status(req, "503 Service Unavailable");
         return httpd_resp_sendstr(req, "BLE busy or unavailable");
     }
@@ -295,7 +299,7 @@ bool ble_manager_setpoint_command(bool ph,const char *data,int len){
     uint8_t own=s_own_addr_type;
     portEXIT_CRITICAL(&s_lock);
     esp_err_t rc=ESP_ERR_INVALID_STATE;
-    if(ready&&wifi_is_connected()&&!wifi_is_provisioning_active())rc=viron_request_setpoint(own,ph,n);
+    if(ready&&!dolphin_busy()&&wifi_is_connected()&&!wifi_is_provisioning_active())rc=viron_request_setpoint(own,ph,n);
     xSemaphoreGive(s_op_mutex);
     if(rc==ESP_OK)ESP_LOGI(TAG,"MQTT Viron %s write requested: %u",ph?"pH":"ORP",n);
     return rc==ESP_OK;
@@ -310,7 +314,38 @@ static esp_err_t serialized(httpd_req_t *req, esp_err_t (*handler)(httpd_req_t *
     xSemaphoreGive(s_op_mutex);
     return rc;
 }
-static esp_err_t scan_post(httpd_req_t *req){return serialized(req,scan_post_inner);}
+// Reuse the scan URI to avoid consuming another HTTP handler slot.
+static esp_err_t scan_or_dolphin(httpd_req_t *req){
+    char query[64],mac[18],type[4],header[4];
+    if(httpd_req_get_url_query_str(req,query,sizeof(query))!=ESP_OK||
+       httpd_query_key_value(query,"dolphin",mac,sizeof(mac))!=ESP_OK)
+        return scan_post_inner(req);
+    if(httpd_req_get_hdr_value_str(req,"X-Pool-Control",header,sizeof(header))!=ESP_OK||
+       strcmp(header,"1")||httpd_query_key_value(query,"type",type,sizeof(type))!=ESP_OK||
+       (strcmp(type,"0")&&strcmp(type,"1"))){
+        httpd_resp_set_status(req,"400 Bad Request");return httpd_resp_sendstr(req,"Invalid probe request");
+    }
+    ble_addr_t peer={0};bool found=false;
+    portENTER_CRITICAL(&s_lock);
+    bool ready=s_ready&&!s_scanning;
+    uint8_t own=s_own_addr_type;
+    for(unsigned i=0;i<s_count;i++){
+        found_device_t *d=&s_devices[i];char formatted[18];
+        snprintf(formatted,sizeof(formatted),"%02X:%02X:%02X:%02X:%02X:%02X",
+            d->addr[5],d->addr[4],d->addr[3],d->addr[2],d->addr[1],d->addr[0]);
+        if(!strcmp(mac,formatted)&&d->type==(uint8_t)(type[0]-'0')){
+            peer.type=d->type;memcpy(peer.val,d->addr,6);found=true;break;
+        }
+    }
+    portEXIT_CRITICAL(&s_lock);
+    if(!ready||!found||viron_busy()||dolphin_busy()||!wifi_is_connected()||wifi_is_provisioning_active()){
+        httpd_resp_set_status(req,"503 Service Unavailable");return httpd_resp_sendstr(req,"BLE busy or device absent from latest scan");
+    }
+    int rc=dolphin_probe(own,&peer);
+    if(rc){httpd_resp_set_status(req,"503 Service Unavailable");return httpd_resp_sendstr(req,"Dolphin probe could not start");}
+    return httpd_resp_sendstr(req,"Dolphin status probe started");
+}
+static esp_err_t scan_post(httpd_req_t *req){return serialized(req,scan_or_dolphin);}
 static esp_err_t viron_handler(httpd_req_t *req){return serialized(req,viron_handler_inner);}
 
 void ble_manager_register(httpd_handle_t server)

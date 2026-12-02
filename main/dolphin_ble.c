@@ -1,0 +1,256 @@
+// Experimental, manually initiated read-only Dolphin Plus IoT probe.
+// Protocol reference: randrcomputers/ha-maytronics-dolphin-plus, protocol.py
+// and protocols/ble_iot_protocol.json (system_status: FFF8 / 07).
+// No motor, cycle, schedule or persistent configuration commands.
+#include "dolphin_ble.h"
+#include "host/ble_gap.h"
+#include "host/ble_gatt.h"
+#include "host/ble_att.h"
+#include "host/ble_hs_mbuf.h"
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_npl.h"
+#include "os/os_mbuf.h"
+#include "freertos/FreeRTOS.h"
+#include "esp_log.h"
+#include <stdio.h>
+#include <string.h>
+
+static const char *TAG = "DOLPHIN_BLE";
+#define DUUID(v) BLE_UUID128_INIT(0x1b,0xc5,0xd5,0xa5,0x02,0x00,0xa6,0x85,0xe5,0x11,0x35,0x39,v,0xbb,0x5a,0xfd)
+static const ble_uuid128_t svc = DUUID(0xa0), chr = DUUID(0xa1);
+static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
+static bool registered, busy, valid, local_sub, remote_sub, sent, closing;
+static const char *stage = "Not tested";
+static int error;
+static uint16_t conn = BLE_HS_CONN_HANDLE_NONE, local_val, start, end, remote_val, cccd;
+static struct ble_npl_callout timeout_co, send_co;
+static uint8_t status_bytes[6];
+static unsigned chunks;
+static char raw[512];
+static size_t raw_len;
+static char rx[512];
+static size_t rx_len;
+static const char query[] = "03:ab03fff807000002ac";
+
+static void set_stage(const char *s, int e) {
+    portENTER_CRITICAL(&lock); stage=s; error=e; portEXIT_CRITICAL(&lock);
+}
+bool dolphin_busy(void) {
+    portENTER_CRITICAL(&lock); bool b=busy; portEXIT_CRITICAL(&lock); return b;
+}
+static void finish(void) {
+    ble_npl_callout_stop(&timeout_co);
+    ble_npl_callout_stop(&send_co);
+    conn=BLE_HS_CONN_HANDLE_NONE;
+    portENTER_CRITICAL(&lock); busy=false; portEXIT_CRITICAL(&lock);
+}
+static void end_session(void) {
+    if (closing) return;
+    closing=true;
+    ble_npl_callout_stop(&send_co);
+    if (conn==BLE_HS_CONN_HANDLE_NONE) {
+        // Cancellation completes via the connect callback. Do not allow a new
+        // operation until the host reports the old connection attempt ended.
+        int rc=ble_gap_conn_cancel();
+        if (rc) ESP_LOGW(TAG,"Connect cancellation: %d",rc);
+    } else {
+        int rc=ble_gap_terminate(conn,BLE_ERR_REM_USER_CONN_TERM);
+        if (rc==BLE_HS_ENOTCONN) finish();
+        else if (rc) ESP_LOGW(TAG,"Disconnect request failed: %d",rc);
+    }
+}
+static void fail(const char *s,int e) {
+    set_stage(s,e); ESP_LOGW(TAG,"%s: %d",s,e); end_session();
+}
+static void send_cb(struct ble_npl_event *ev);
+static void timeout_cb(struct ble_npl_event *ev) {
+    (void)ev;
+    if (!dolphin_busy()) return;
+    if (closing) { ESP_LOGW(TAG,"Awaiting disconnect; BLE probe remains locked"); return; }
+    fail(!sent?"Timed out preparing mirrored GATT":"Timed out waiting for status",BLE_HS_ETIMEOUT);
+}
+static int server_access(uint16_t ch,uint16_t attr,struct ble_gatt_access_ctxt *ctxt,void *arg) {
+    (void)ch;(void)attr;(void)arg;
+    // Readable placeholder only. Commands are targeted notifications.
+    uint8_t zero=0;
+    if (ctxt->op!=BLE_GATT_ACCESS_OP_READ_CHR) return BLE_ATT_ERR_UNLIKELY;
+    return os_mbuf_append(ctxt->om,&zero,1)==0?0:BLE_ATT_ERR_INSUFFICIENT_RES;
+}
+static const struct ble_gatt_svc_def services[] = {
+    {.type=BLE_GATT_SVC_TYPE_PRIMARY,.uuid=&svc.u,.characteristics=(struct ble_gatt_chr_def[]){
+        {.uuid=&chr.u,.access_cb=server_access,.flags=BLE_GATT_CHR_F_READ|BLE_GATT_CHR_F_NOTIFY,.val_handle=&local_val},
+        {0}
+    }},
+    {0}
+};
+void dolphin_init(void) {
+    int rc=ble_gatts_count_cfg(services);
+    if (!rc) rc=ble_gatts_add_svcs(services);
+    if (rc) { set_stage("Mirrored GATT registration failed",rc); ESP_LOGW(TAG,"GATT registration: %d",rc); return; }
+    ble_npl_callout_init(&timeout_co,nimble_port_get_dflt_eventq(),timeout_cb,NULL);
+    ble_npl_callout_init(&send_co,nimble_port_get_dflt_eventq(),send_cb,NULL);
+    registered=true;
+}
+static void send_cb(struct ble_npl_event *ev) {
+    (void)ev;
+    if (!dolphin_busy()||closing||sent||!local_sub||!remote_sub||conn==BLE_HS_CONN_HANDLE_NONE) return;
+    if (ble_att_mtu(conn)<sizeof(query)+2) { fail("ATT MTU too small for status request",BLE_HS_EMSGSIZE); return; }
+    struct os_mbuf *om=ble_hs_mbuf_from_flat(query,sizeof(query)-1);
+    if (!om) { fail("Status request allocation",BLE_HS_ENOMEM); return; }
+    sent=true;
+    set_stage("Waiting for status response",0);
+    int rc=ble_gatts_notify_custom(conn,local_val,om);
+    if (rc) { fail("Status notify",rc); return; }
+    ESP_LOGI(TAG,"TX %s",query);
+}
+static void maybe_send(void) {
+    if (local_sub&&remote_sub&&!sent&&!closing) {
+        set_stage("Both notification subscriptions ready",0);
+        ble_npl_callout_reset(&send_co,ble_npl_time_ms_to_ticks32(250));
+    }
+}
+static int hex(char c) {
+    if(c>='0'&&c<='9')return c-'0';
+    if(c>='a'&&c<='f')return c-'a'+10;
+    if(c>='A'&&c<='F')return c-'A'+10;
+    return -1;
+}
+static void receive(const uint8_t *buf,size_t n) {
+    ESP_LOG_BUFFER_HEX_LEVEL(TAG,buf,n,ESP_LOG_INFO);
+    portENTER_CRITICAL(&lock);
+    chunks++;
+    for(size_t i=0;i<n&&raw_len<sizeof(raw)-1;i++){
+        unsigned char c=buf[i]; raw[raw_len++]=(c>=32&&c<127)?c:'.';
+    }
+    raw[raw_len]=0;
+    portEXIT_CRITICAL(&lock);
+    if(!sent||closing)return;
+    // First probe accepts only a complete, checksum-verified ASCII frame.
+    // Firmware variants with other length/checksum conventions remain raw logs.
+    for(size_t i=0;i<n;i++){
+        char c=(char)buf[i];
+        if(c==':'){rx_len=1;rx[0]=':';continue;}
+        if(!rx_len)continue;
+        if(hex(c)<0||rx_len>=sizeof(rx)){rx_len=0;continue;}
+        rx[rx_len++]=c;
+        if(rx_len<15)continue;
+        uint8_t frame[255];
+        size_t count=(rx_len-1)/2;
+        if(count>sizeof(frame)){rx_len=0;continue;}
+        for(size_t k=0;k<count;k++)frame[k]=(hex(rx[1+2*k])<<4)|hex(rx[2+2*k]);
+        if(frame[0]!=0xab){rx_len=0;continue;}
+        size_t len=((unsigned)frame[5]<<8)|frame[6];
+        if(len>sizeof(frame)-9){rx_len=0;continue;}
+        if(count<len+9)continue;
+        unsigned sum=0;
+        for(size_t k=0;k<len+7;k++)sum+=frame[k];
+        bool ok=frame[4]==0x07&&len>=7&&
+                (uint16_t)sum==(((unsigned)frame[len+7]<<8)|frame[len+8]);
+        rx_len=0;
+        if(!ok){ESP_LOGW(TAG,"Unverified status frame; retaining raw data");continue;}
+        // Wire layout: ACK, motor state, power supply state, filter,
+        // cleaning mode, configured cycle duration (big endian).
+        portENTER_CRITICAL(&lock);
+        memcpy(status_bytes,frame+8,sizeof(status_bytes));
+        valid=true; stage="Checksum-verified status response"; error=0;
+        portEXIT_CRITICAL(&lock);
+        ESP_LOGI(TAG,"Verified status frame (ACK 0x%02x)",frame[7]);
+        end_session(); return;
+    }
+}
+static int sub_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_attr *a,void *arg){
+    (void)a;(void)arg;if(ch!=conn||closing)return 0;
+    if(e->status){fail("Remote CCCD write",e->status);return 0;}
+    remote_sub=true;set_stage("Waiting for power supply to subscribe",0);maybe_send();return 0;
+}
+static int dsc_cb(uint16_t ch,const struct ble_gatt_error *e,uint16_t val,const struct ble_gatt_dsc *d,void *arg){
+    (void)arg;(void)val;if(ch!=conn||closing)return 0;
+    if(!e->status&&d){if(ble_uuid_u16(&d->uuid.u)==0x2902)cccd=d->handle;return 0;}
+    if(e->status!=BLE_HS_EDONE||!cccd){fail("Remote CCCD discovery",e->status);return 0;}
+    const uint8_t enable[]={1,0};
+    int rc=ble_gattc_write_flat(conn,cccd,enable,sizeof(enable),sub_cb,NULL);
+    if(rc)fail("Remote subscribe start",rc);
+    return 0;
+}
+static int chr_cb(uint16_t ch,const struct ble_gatt_error *e,const struct ble_gatt_chr *c,void *arg){
+    (void)arg;if(ch!=conn||closing)return 0;
+    if(!e->status&&c){
+        if(!ble_uuid_cmp(&c->uuid.u,&chr.u)&&(c->properties&BLE_GATT_CHR_PROP_NOTIFY))remote_val=c->val_handle;
+        return 0;
+    }
+    if(e->status!=BLE_HS_EDONE||!remote_val||remote_val>=end){fail("Dolphin notify characteristic missing",e->status);return 0;}
+    set_stage("Discovering notification descriptor",0);
+    int rc=ble_gattc_disc_all_dscs(conn,remote_val,end,dsc_cb,NULL);
+    if(rc)fail("Descriptor discovery start",rc);
+    return 0;
+}
+static int svc_cb(uint16_t ch,const struct ble_gatt_error *e,const struct ble_gatt_svc *s,void *arg){
+    (void)arg;if(ch!=conn||closing)return 0;
+    if(!e->status&&s){start=s->start_handle;end=s->end_handle;return 0;}
+    if(e->status!=BLE_HS_EDONE||!start){fail("Dolphin service missing",e->status);return 0;}
+    set_stage("Discovering Dolphin characteristic",0);
+    int rc=ble_gattc_disc_all_chrs(conn,start,end,chr_cb,NULL);
+    if(rc)fail("Characteristic discovery start",rc);
+    return 0;
+}
+static void discover(void){
+    set_stage("Discovering Dolphin service",0);
+    int rc=ble_gattc_disc_svc_by_uuid(conn,&svc.u,svc_cb,NULL);
+    if(rc)fail("Service discovery start",rc);
+}
+static int mtu_cb(uint16_t ch,const struct ble_gatt_error *e,uint16_t mtu,void *arg){
+    (void)e;(void)mtu;(void)arg;if(ch==conn&&!closing)discover();return 0;
+}
+static int gap(struct ble_gap_event *e,void *arg) {
+    (void)arg;
+    if(e->type==BLE_GAP_EVENT_CONNECT){
+        if(e->connect.status){if(!closing)set_stage("Connection failed",e->connect.status);finish();return 0;}
+        conn=e->connect.conn_handle;
+        if(closing){int rc=ble_gap_terminate(conn,BLE_ERR_REM_USER_CONN_TERM);if(rc==BLE_HS_ENOTCONN)finish();return 0;}
+        set_stage("Negotiating ATT MTU",0);
+        int rc=ble_gattc_exchange_mtu(conn,mtu_cb,NULL);
+        if(rc)discover();
+    }else if(e->type==BLE_GAP_EVENT_DISCONNECT){
+        if(!closing)set_stage("Disconnected before status verified",e->disconnect.reason);
+        finish();
+    }else if(e->type==BLE_GAP_EVENT_SUBSCRIBE){
+        if(e->subscribe.conn_handle==conn&&e->subscribe.attr_handle==local_val){
+            local_sub=e->subscribe.cur_notify;maybe_send();
+        }
+    }else if(e->type==BLE_GAP_EVENT_NOTIFY_RX){
+        if(e->notify_rx.conn_handle==conn&&e->notify_rx.attr_handle==remote_val){
+            uint8_t buf[256];size_t n=OS_MBUF_PKTLEN(e->notify_rx.om);
+            if(n<=sizeof(buf)&&!os_mbuf_copydata(e->notify_rx.om,0,n,buf))receive(buf,n);
+            else ESP_LOGW(TAG,"Oversized notification");
+        }
+    }
+    return 0;
+}
+int dolphin_probe(uint8_t own,const ble_addr_t *peer){
+    if(!registered||!local_val||dolphin_busy())return BLE_HS_EBUSY;
+    local_sub=remote_sub=sent=closing=false;start=end=remote_val=cccd=0;rx_len=0;
+    portENTER_CRITICAL(&lock);
+    busy=true;valid=false;raw_len=0;raw[0]=0;chunks=0;stage="Connecting";error=0;
+    portEXIT_CRITICAL(&lock);
+    ble_npl_callout_reset(&timeout_co,ble_npl_time_ms_to_ticks32(20000));
+    int rc=ble_gap_connect(own,peer,10000,NULL,gap,NULL);
+    if(rc){set_stage("Connection start failed",rc);finish();}
+    return rc;
+}
+void dolphin_reset(int reason){
+    if(dolphin_busy()){set_stage("BLE host reset",reason);finish();}
+}
+void dolphin_status(cJSON *root){
+    bool b,v;const char *s;int err;unsigned n;char captured[512];uint8_t data[6];
+    portENTER_CRITICAL(&lock);
+    b=busy;v=valid;s=stage;err=error;n=chunks;memcpy(captured,raw,sizeof(captured));memcpy(data,status_bytes,sizeof(data));
+    portEXIT_CRITICAL(&lock);
+    cJSON *d=cJSON_AddObjectToObject(root,"dolphin");if(!d)return;
+    cJSON_AddBoolToObject(d,"available",registered&&local_val!=0);
+    cJSON_AddBoolToObject(d,"busy",b);cJSON_AddBoolToObject(d,"valid",v);
+    cJSON_AddStringToObject(d,"stage",s);cJSON_AddNumberToObject(d,"error",err);
+    cJSON_AddNumberToObject(d,"notifications",n);cJSON_AddStringToObject(d,"raw",captured);
+    if(v){cJSON_AddNumberToObject(d,"motor_state",data[0]);cJSON_AddNumberToObject(d,"power_state",data[1]);
+        cJSON_AddNumberToObject(d,"filter_raw",data[2]);cJSON_AddNumberToObject(d,"cleaning_mode",data[3]);
+        cJSON_AddNumberToObject(d,"cycle_minutes",((unsigned)data[4]<<8)|data[5]);}
+}
