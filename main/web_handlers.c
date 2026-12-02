@@ -2607,7 +2607,7 @@ static const char BLE_PAGE[] =
     "el('dolphinConfig').textContent=d.configured?'Saved: '+d.address+' · polling '+(d.poll_enabled?'on (60 s)':'off'):'No saved device';"
     "el('dolphinSave').disabled=busy||!d.can_save;el('dolphinRead').disabled=busy||!d.configured;el('dolphinPoll').disabled=busy||!d.configured;"
     "el('dolphinPoll').textContent=d.poll_enabled?'Disable polling':'Enable 60 s polling';el('dolphinPoll').dataset.on=d.poll_enabled?'1':'0';"
-    "const name=(a,n)=>a[n]??('Unknown ('+n+')');const modes={1:'Regular',2:'Fast',3:'Cove',4:'Floor',5:'Waterline',6:'Ultra',7:'Spot',8:'Wall',9:'Tic-tac',10:'Custom',11:'Pick-up',15:'Stairs',254:'Empty'};"
+    "const name=(a,n)=>(a[n]===undefined?'Unknown ('+n+')':a[n]);const modes={1:'Regular',2:'Fast',3:'Cove',4:'Floor',5:'Waterline',6:'Ultra',7:'Spot',8:'Wall',9:'Tic-tac',10:'Custom',11:'Pick-up',15:'Stairs',254:'Empty'};"
     "const dr=[['Notifications',d.notifications||0],['Consecutive failures',d.consecutive_failures||0]];if(d.valid){"
     "const filter=d.filter_raw<=100?d.filter_raw+'% (reported)':d.filter_raw===101?'Sensor fault':d.filter_raw===102?'Not available':'Unknown ('+d.filter_raw+')';"
     "dr.push(['Sample device',d.sample_address],['Sample age',d.age_seconds+' s'+(d.fresh?'':' (last known; stale)')],['Robot state',name(['Init','Mapping','Scanning','Recovery','Finished','Fault','Programming','Not connected'],d.motor_state)],['Power supply',name(['Off','On','Weekly hold','Delay hold','Programming','Cleaning','Sleep'],d.power_state)],['Filter',filter],['Cleaning mode',name(modes,d.cleaning_mode)],['Configured cycle',d.cycle_minutes+' min']);}fill('dolphinData',dr);"
