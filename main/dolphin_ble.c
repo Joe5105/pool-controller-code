@@ -12,6 +12,8 @@
 #include "os/os_mbuf.h"
 #include "freertos/FreeRTOS.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "nvs.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -25,6 +27,75 @@ static int error;
 static uint16_t conn = BLE_HS_CONN_HANDLE_NONE, local_val, start, end, remote_val, cccd;
 static struct ble_npl_callout timeout_co, send_co;
 static uint8_t status_bytes[6];
+typedef struct { uint8_t version,enabled,type,addr[6]; } dolphin_cfg_t;
+static dolphin_cfg_t cfg;
+static ble_addr_t active_peer, sample_peer;
+static bool session_ok;
+static int64_t sample_us, next_poll_us;
+static unsigned failures;
+static bool same_peer(const ble_addr_t *a,const ble_addr_t *b){
+    return a->type==b->type&&!memcmp(a->val,b->val,6);
+}
+static void format_mac(const uint8_t *a,char *buf){
+    snprintf(buf,18,"%02X:%02X:%02X:%02X:%02X:%02X",a[5],a[4],a[3],a[2],a[1],a[0]);
+}
+static void load_config(void){
+    nvs_handle_t n;
+    if(nvs_open("dolphin_ble",NVS_READONLY,&n)==ESP_OK){
+        size_t len=sizeof(cfg);
+        if(nvs_get_blob(n,"cfg",&cfg,&len)!=ESP_OK||len!=sizeof(cfg)||cfg.version!=1||cfg.type>1||cfg.enabled>1)
+            memset(&cfg,0,sizeof(cfg));
+        nvs_close(n);
+    }
+    next_poll_us=esp_timer_get_time()+30000000;
+}
+static esp_err_t store_config(const dolphin_cfg_t *c){
+    nvs_handle_t n;
+    esp_err_t rc=nvs_open("dolphin_ble",NVS_READWRITE,&n);
+    if(rc==ESP_OK){
+        rc=nvs_set_blob(n,"cfg",c,sizeof(*c));
+        if(rc==ESP_OK)rc=nvs_commit(n);
+        nvs_close(n);
+    }
+    if(rc==ESP_OK){
+        portENTER_CRITICAL(&lock);
+        cfg=*c; failures=0; next_poll_us=esp_timer_get_time()+10000000;
+        portEXIT_CRITICAL(&lock);
+    }
+    return rc;
+}
+esp_err_t dolphin_save_last(void){
+    dolphin_cfg_t c={.version=1,.enabled=0};
+    portENTER_CRITICAL(&lock);
+    bool ok=!busy&&valid&&session_ok&&same_peer(&sample_peer,&active_peer);
+    if(ok){c.type=sample_peer.type;memcpy(c.addr,sample_peer.val,6);}
+    portEXIT_CRITICAL(&lock);
+    return ok?store_config(&c):ESP_ERR_INVALID_STATE;
+}
+esp_err_t dolphin_set_poll(bool enable){
+    portENTER_CRITICAL(&lock);
+    dolphin_cfg_t c=cfg;
+    bool ok=!busy&&c.version==1;
+    portEXIT_CRITICAL(&lock);
+    if(!ok)return ESP_ERR_INVALID_STATE;
+    c.enabled=enable;
+    return store_config(&c);
+}
+int dolphin_read_saved(uint8_t own){
+    portENTER_CRITICAL(&lock);
+    dolphin_cfg_t c=cfg;
+    portEXIT_CRITICAL(&lock);
+    if(c.version!=1)return BLE_HS_EINVAL;
+    ble_addr_t peer={.type=c.type};
+    memcpy(peer.val,c.addr,6);
+    return dolphin_probe(own,&peer);
+}
+void dolphin_poll(uint8_t own){
+    portENTER_CRITICAL(&lock);
+    bool due=cfg.version==1&&cfg.enabled&&!busy&&esp_timer_get_time()>=next_poll_us;
+    portEXIT_CRITICAL(&lock);
+    if(due)(void)dolphin_read_saved(own);
+}
 static unsigned chunks;
 static char raw[512];
 static size_t raw_len;
@@ -42,7 +113,13 @@ static void finish(void) {
     ble_npl_callout_stop(&timeout_co);
     ble_npl_callout_stop(&send_co);
     conn=BLE_HS_CONN_HANDLE_NONE;
-    portENTER_CRITICAL(&lock); busy=false; portEXIT_CRITICAL(&lock);
+    portENTER_CRITICAL(&lock);
+    if(session_ok)failures=0;else if(failures<3)failures++;
+    unsigned delay=session_ok?60:(60U<<failures);
+    if(delay>300)delay=300;
+    next_poll_us=esp_timer_get_time()+(int64_t)delay*1000000;
+    busy=false;
+    portEXIT_CRITICAL(&lock);
 }
 static void end_session(void) {
     if (closing) return;
@@ -84,12 +161,14 @@ static const struct ble_gatt_svc_def services[] = {
     {0}
 };
 void dolphin_init(void) {
+    load_config();
     int rc=ble_gatts_count_cfg(services);
     if (!rc) rc=ble_gatts_add_svcs(services);
     if (rc) { set_stage("Mirrored GATT registration failed",rc); ESP_LOGW(TAG,"GATT registration: %d",rc); return; }
     ble_npl_callout_init(&timeout_co,nimble_port_get_dflt_eventq(),timeout_cb,NULL);
     ble_npl_callout_init(&send_co,nimble_port_get_dflt_eventq(),send_cb,NULL);
     registered=true;
+    if(cfg.version==1)set_stage("Saved device; awaiting status",0);
 }
 static void send_cb(struct ble_npl_event *ev) {
     (void)ev;
@@ -144,7 +223,7 @@ static void receive(const uint8_t *buf,size_t n) {
         if(count<len+9)continue;
         unsigned sum=0;
         for(size_t k=0;k<len+7;k++)sum+=frame[k];
-        bool ok=frame[4]==0x07&&len>=7&&
+        bool ok=frame[4]==0x07&&len>=7&&frame[7]==0&&
                 (uint16_t)sum==(((unsigned)frame[len+7]<<8)|frame[len+8]);
         rx_len=0;
         if(!ok){ESP_LOGW(TAG,"Unverified status frame; retaining raw data");continue;}
@@ -152,7 +231,8 @@ static void receive(const uint8_t *buf,size_t n) {
         // cleaning mode, configured cycle duration (big endian).
         portENTER_CRITICAL(&lock);
         memcpy(status_bytes,frame+8,sizeof(status_bytes));
-        valid=true; stage="Checksum-verified status response"; error=0;
+        valid=true; session_ok=true; sample_peer=active_peer; sample_us=esp_timer_get_time();
+        stage="Checksum-verified status response"; error=0;
         portEXIT_CRITICAL(&lock);
         ESP_LOGI(TAG,"Verified status frame (ACK 0x%02x)",frame[7]);
         end_session(); return;
@@ -230,7 +310,10 @@ int dolphin_probe(uint8_t own,const ble_addr_t *peer){
     if(!registered||!local_val||dolphin_busy())return BLE_HS_EBUSY;
     local_sub=remote_sub=sent=closing=false;start=end=remote_val=cccd=0;rx_len=0;
     portENTER_CRITICAL(&lock);
-    busy=true;valid=false;raw_len=0;raw[0]=0;chunks=0;stage="Connecting";error=0;
+    active_peer=*peer;
+    if(!same_peer(&sample_peer,peer))valid=false;
+    session_ok=false;
+    busy=true;raw_len=0;raw[0]=0;chunks=0;stage="Connecting";error=0;
     portEXIT_CRITICAL(&lock);
     ble_npl_callout_reset(&timeout_co,ble_npl_time_ms_to_ticks32(20000));
     int rc=ble_gap_connect(own,peer,10000,NULL,gap,NULL);
@@ -241,13 +324,27 @@ void dolphin_reset(int reason){
     if(dolphin_busy()){set_stage("BLE host reset",reason);finish();}
 }
 void dolphin_status(cJSON *root){
-    bool b,v;const char *s;int err;unsigned n;char captured[512];uint8_t data[6];
+    bool b,v,ok;const char *s;int err;unsigned n,failed;int64_t ts;
+    dolphin_cfg_t c;ble_addr_t peer;char captured[512];uint8_t data[6];
     portENTER_CRITICAL(&lock);
-    b=busy;v=valid;s=stage;err=error;n=chunks;memcpy(captured,raw,sizeof(captured));memcpy(data,status_bytes,sizeof(data));
+    b=busy;v=valid;ok=session_ok;s=stage;err=error;n=chunks;failed=failures;ts=sample_us;c=cfg;peer=sample_peer;
+    memcpy(captured,raw,sizeof(captured));memcpy(data,status_bytes,sizeof(data));
     portEXIT_CRITICAL(&lock);
     cJSON *d=cJSON_AddObjectToObject(root,"dolphin");if(!d)return;
     cJSON_AddBoolToObject(d,"available",registered&&local_val!=0);
     cJSON_AddBoolToObject(d,"busy",b);cJSON_AddBoolToObject(d,"valid",v);
+    cJSON_AddBoolToObject(d,"configured",c.version==1);
+    cJSON_AddBoolToObject(d,"poll_enabled",c.version==1&&c.enabled);
+    cJSON_AddNumberToObject(d,"consecutive_failures",failed);
+    if(c.version==1){char mac[18];format_mac(c.addr,mac);cJSON_AddStringToObject(d,"address",mac);}
+    bool saved_match=c.version==1&&c.type==peer.type&&!memcmp(c.addr,peer.val,6);
+    cJSON_AddBoolToObject(d,"can_save",v&&ok&&!b&&!saved_match);
+    if(v){
+        char mac[18];format_mac(peer.val,mac);cJSON_AddStringToObject(d,"sample_address",mac);
+        int64_t age=(esp_timer_get_time()-ts)/1000000;
+        cJSON_AddNumberToObject(d,"age_seconds",age);
+        cJSON_AddBoolToObject(d,"fresh",age<=180&&(ok||b));
+    }
     cJSON_AddStringToObject(d,"stage",s);cJSON_AddNumberToObject(d,"error",err);
     cJSON_AddNumberToObject(d,"notifications",n);cJSON_AddStringToObject(d,"raw",captured);
     if(v){cJSON_AddNumberToObject(d,"motor_state",data[0]);cJSON_AddNumberToObject(d,"power_state",data[1]);

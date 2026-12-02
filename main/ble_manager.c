@@ -50,7 +50,11 @@ static void poll_task(void *arg)
             bool ready=s_ready&&!s_scanning;
             uint8_t own=s_own_addr_type;
             portEXIT_CRITICAL(&s_lock);
-            if(ready&&!dolphin_busy()&&!wifi_is_provisioning_active()) viron_poll(own);
+            if(ready&&!dolphin_busy()&&!wifi_is_provisioning_active()) {
+                viron_poll(own);
+                // Chlorinator always gets first opportunity to use the radio.
+                if(!viron_busy()&&wifi_is_connected())dolphin_poll(own);
+            }
             xSemaphoreGive(s_op_mutex);
         }
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -316,7 +320,28 @@ static esp_err_t serialized(httpd_req_t *req, esp_err_t (*handler)(httpd_req_t *
 }
 // Reuse the scan URI to avoid consuming another HTTP handler slot.
 static esp_err_t scan_or_dolphin(httpd_req_t *req){
-    char query[64],mac[18],type[4],header[4];
+    char query[64],mac[18],type[4],header[4],action[24];
+    if(httpd_req_get_url_query_str(req,query,sizeof(query))==ESP_OK&&
+       httpd_query_key_value(query,"dolphin_action",action,sizeof(action))==ESP_OK){
+        if(httpd_req_get_hdr_value_str(req,"X-Pool-Control",header,sizeof(header))!=ESP_OK||
+           strcmp(header,"1")){
+            httpd_resp_set_status(req,"400 Bad Request");return httpd_resp_sendstr(req,"Invalid Dolphin request");
+        }
+        portENTER_CRITICAL(&s_lock);
+        bool ready=s_ready&&!s_scanning;uint8_t own=s_own_addr_type;
+        portEXIT_CRITICAL(&s_lock);
+        if(!ready||viron_busy()||dolphin_busy()||!wifi_is_connected()||wifi_is_provisioning_active()){
+            httpd_resp_set_status(req,"503 Service Unavailable");return httpd_resp_sendstr(req,"BLE busy; retry");
+        }
+        int rc;
+        if(!strcmp(action,"save"))rc=dolphin_save_last();
+        else if(!strcmp(action,"poll_on"))rc=dolphin_set_poll(true);
+        else if(!strcmp(action,"poll_off"))rc=dolphin_set_poll(false);
+        else if(!strcmp(action,"read"))rc=dolphin_read_saved(own);
+        else {httpd_resp_set_status(req,"400 Bad Request");return httpd_resp_sendstr(req,"Unknown Dolphin action");}
+        if(rc){httpd_resp_set_status(req,"503 Service Unavailable");return httpd_resp_sendstr(req,"Dolphin action failed; retry");}
+        return httpd_resp_sendstr(req,"Dolphin action accepted");
+    }
     if(httpd_req_get_url_query_str(req,query,sizeof(query))!=ESP_OK||
        httpd_query_key_value(query,"dolphin",mac,sizeof(mac))!=ESP_OK)
         return scan_post_inner(req);
