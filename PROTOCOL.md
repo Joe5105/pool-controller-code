@@ -3257,3 +3257,8 @@ Controlled captures on 2026-11-30 (Viron 5.8, Touchscreen 3.10) show a broadcast
 ### Passive Viron correlation trace
 
 Bluetooth page links to `/ble?trace=1` (generated CSV from the existing Bluetooth GET handler). A bounded RAM ring of 768 compact events records selected validated Viron bus messages and existing successful BLE samples with shared uptime seconds. Records on change plus periodic heartbeats; E8 and live chemistry readings are throttled. Raw BLE state fields, reversal count, inhibit data, setup and capabilities are included; authentication/session data are excluded. No new bus reads, BLE reads or control writes. Reboot clears the ring, old events are overwritten and the CSV reports lost rows. Hypothesis only: EA=3000 on a pool configured for 30000 L could indicate volume in 10 L units; E9 could track reversal timing. Neither mapping is established.
+
+
+### Timed BLE acid-dosing inhibition
+
+Action 11 sends a minute count in the 32-bit little-endian period field. Remote requests allow integer durations 1–1440 minutes, with presets for 30 minutes, 1, 2, 4, 8 and 24 hours. The maximum matches the existing third-party AstralPool HA integration, not a verified Viron firmware limit. Requires fresh telemetry, automatic pH dosing and no existing inhibition; no indefinite inhibit, renewal or early cancellation. Readback verifies timed status and remaining minutes within one minute of the request; different accepted durations are reported separately. The chlorinator owns the countdown, not the ESP. Longer durations require hardware validation.

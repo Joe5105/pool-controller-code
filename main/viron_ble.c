@@ -1,6 +1,7 @@
 // Viron protocol adapted from pbutterworth/pychlorinator (MIT).
 // See third_party/pychlorinator-LICENSE.txt. Explicit verified setup writes.
 #include "viron_ble.h"
+#include "config.h"
 #include "viron_trace.h"
 #include "freertos/FreeRTOS.h"
 #include "esp_log.h"
@@ -227,7 +228,16 @@ static int read_cb(uint16_t ch,const struct ble_gatt_error *e,struct ble_gatt_at
     const char *result=NULL;
     if(action_readback){
         viron_trace_event(write_kind,3,write_value);
-        if(write_kind==5)result=(set[2]==2&&((unsigned)set[0]|((unsigned)set[1]<<8))>0&&((unsigned)set[0]|((unsigned)set[1]<<8))<=write_value)?"Timed acid inhibit verified":"Action acknowledged; inhibit not yet confirmed";
+        if(write_kind==5){
+            unsigned remaining=(unsigned)set[0]|((unsigned)set[1]<<8);
+            // Allow one minute of countdown rounding; do not report a
+            // device-clamped duration as verified.
+            if(set[2]==2 && remaining>0 && remaining<=write_value && remaining+1>=write_value)
+                result="Timed acid inhibit verified";
+            else if(set[2]==2 && remaining>0)
+                result="Acid inhibited; duration differs from request. Check remaining time.";
+            else result="Action acknowledged; inhibit not yet confirmed";
+        }
         else if(write_kind==4)result=s[3]==0?"No information message on readback":"Action acknowledged; message still present";
         else result=write_kind==3?"Reset acknowledged; check statistics readback":"Reversal acknowledged; check cell and reversal count";
     }
@@ -300,7 +310,7 @@ esp_err_t viron_request_setpoint(uint8_t own,bool ph,unsigned value){
     return rc;
 }
 static esp_err_t viron_request_maintenance(uint8_t own,unsigned kind,unsigned value){
-    if(kind<3||kind>6||(kind==5&&(value<1||value>60)))return ESP_ERR_INVALID_ARG;
+    if(kind<3||kind>6||(kind==5&&(value<1||value>VIRON_ACID_INHIBIT_MAX_MINUTES)))return ESP_ERR_INVALID_ARG;
     portENTER_CRITICAL(&lock);
     unsigned stale=poll_seconds*3>90?poll_seconds*3:90;
     bool ready=configured()&&!busy&&valid&&(esp_timer_get_time()-sample.timestamp)<(int64_t)stale*1000000;
@@ -409,7 +419,7 @@ esp_err_t viron_post(httpd_req_t *req,uint8_t own){
         if(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(j,"confirm")))rc=viron_request_maintenance(own,6,13);
     }else if(cJSON_IsString(action)&&!strcmp(action->valuestring,"inhibit_acid")){
         cJSON *v=cJSON_GetObjectItemCaseSensitive(j,"minutes");
-        if(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(j,"confirm"))&&cJSON_IsNumber(v)&&v->valuedouble==v->valueint&&v->valueint>=1&&v->valueint<=60)rc=viron_request_maintenance(own,5,(unsigned)v->valueint);
+        if(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(j,"confirm"))&&cJSON_IsNumber(v)&&v->valuedouble==v->valueint&&v->valueint>=1&&v->valueint<=VIRON_ACID_INHIBIT_MAX_MINUTES)rc=viron_request_maintenance(own,5,(unsigned)v->valueint);
     }else if(cJSON_IsString(action)&&!strcmp(action->valuestring,"trace_raw")){
         cJSON *v=cJSON_GetObjectItemCaseSensitive(j,"enabled");if(cJSON_IsBool(v)){viron_trace_set_raw(cJSON_IsTrue(v));rc=ESP_OK;}
     }else if(cJSON_IsString(action)&&(!strcmp(action->valuestring,"set_ph")||!strcmp(action->valuestring,"set_orp"))){

@@ -26,6 +26,8 @@
 #define CHLOR_ORP_MIN_MV 200
 #define CHLOR_ORP_MAX_MV 800
 #define CHLOR_ORP_STEP_MV 5
+// Timed acid inhibition only; no indefinite inhibition or automatic renewal.
+#define VIRON_ACID_INHIBIT_MAX_MINUTES 1440
 
 #define HTTP_MAX_URI_HANDLERS          32      // Includes experimental BLE endpoints; spare for growth
 #define HTTP_RECV_TIMEOUT_SEC          10      // Timeout for receiving requests
