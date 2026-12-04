@@ -1,6 +1,6 @@
 #include "mqtt_discovery.h"
 #include "viron_telemetry.h"
-#include "dolphin_ble.h"
+#include "dolphin_telemetry.h"
 #include "config.h"
 #include "mqtt_poolclient.h"
 #include "message_decoder.h"
