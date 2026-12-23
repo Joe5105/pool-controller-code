@@ -2,6 +2,7 @@
 #include "viron_ble.h"
 #include "dolphin_ble.h"
 #include "wifi_provisioning.h"
+#include "web_origin.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -284,6 +285,10 @@ bool ble_manager_setpoint_command(bool ph,const char *data,int len){
 }
 static esp_err_t serialized(httpd_req_t *req, esp_err_t (*handler)(httpd_req_t *))
 {
+    if (!web_origin_request_allowed(req)) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        return httpd_resp_sendstr(req, "Cross-site request rejected");
+    }
     if(!s_op_mutex||xSemaphoreTake(s_op_mutex,0)!=pdTRUE){
         httpd_resp_set_status(req,"503 Service Unavailable");
         return httpd_resp_sendstr(req,"BLE operation busy; retry");

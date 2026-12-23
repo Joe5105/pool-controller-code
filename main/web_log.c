@@ -1,6 +1,7 @@
 #include "web_log.h"
 #include "config.h"
 #include "bus.h"
+#include "web_origin.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -228,48 +229,25 @@ static void web_log_sender_task(void *arg)
 // WebSocket endpoint
 // ======================================================
 
-// A browser always sends Origin on a WebSocket handshake, and WebSockets are
-// exempt from the same-origin policy. Without this check any web page open in
-// a browser on the LAN could connect, read the log and write to the bus.
-// Clients that send no Origin (websocat, scripts) aren't browsers and so can't
-// be driven by a third-party page; they get the same access as port 7373.
-static bool origin_allowed(httpd_req_t *req)
+// ESP-IDF 5.5.5+ handles the handshake before the URI handler.
+#if !defined(CONFIG_HTTPD_WS_PRE_HANDSHAKE_CB_SUPPORT) || !defined(CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT)
+#error "Debug WebSocket requires both handshake callbacks"
+#endif
+static esp_err_t ws_log_pre_handshake(httpd_req_t *req)
 {
-    size_t origin_len = httpd_req_get_hdr_value_len(req, "Origin");
-    if (origin_len == 0) {
-        return true;
-    }
-
-    char origin[WEB_LOG_HOST_MAX];
-    char host[WEB_LOG_HOST_MAX];
-    if (origin_len >= sizeof(origin) ||
-        httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin)) != ESP_OK ||
-        httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK) {
-        return false;
-    }
-
-    const char *origin_host = strstr(origin, "://");
-    origin_host = origin_host ? origin_host + 3 : origin;
-    return strcasecmp(origin_host, host) == 0;
+    return web_origin_request_allowed(req) ? ESP_OK : ESP_FAIL;
 }
-
+static esp_err_t ws_log_post_handshake(httpd_req_t *req)
+{
+    int fd=httpd_req_to_sockfd(req);
+    struct timeval timeout={.tv_sec=1,.tv_usec=0};
+    if(setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout))!=0)return ESP_FAIL;
+    add_client(fd);
+    ESP_LOGI(TAG, "Log viewer connected (%d open)", s_num_clients);
+    return ESP_OK;
+}
 static esp_err_t ws_log_handler(httpd_req_t *req)
 {
-    if (req->method == HTTP_GET) {
-        if (!origin_allowed(req)) {
-            ESP_LOGW(TAG, "Rejected log viewer from a foreign origin");
-            return ESP_FAIL;  // Closes the session
-        }
-        // Handshake complete — register this socket as a viewer
-        int fd=httpd_req_to_sockfd(req);
-        // A slow debug viewer must not monopolize the HTTP server task.
-        struct timeval timeout={.tv_sec=1,.tv_usec=0};
-        if(setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout))!=0)return ESP_FAIL;
-        add_client(fd);
-        ESP_LOGI(TAG, "Log viewer connected (%d open)", s_num_clients);
-        return ESP_OK;
-    }
-
     // Frames from the page: a periodic keepalive (so httpd's LRU purge doesn't
     // pick this long-lived socket), or "TX <hex>" to send a frame to the bus.
     httpd_ws_frame_t frame = {0};
@@ -305,6 +283,8 @@ static const httpd_uri_t ws_log_uri = {
     .method       = HTTP_GET,
     .handler      = ws_log_handler,
     .is_websocket = true,
+    .ws_pre_handshake_cb = ws_log_pre_handshake,
+    .ws_post_handshake_cb = ws_log_post_handshake,
 };
 
 // ======================================================

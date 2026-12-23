@@ -3,6 +3,7 @@
 #include "viron_ble.h"
 #include "viron_trace.h"
 #include "config.h"
+#include "web_origin.h"
 #include "wifi_provisioning.h"
 #include "pool_state.h"
 #include "mqtt_poolclient.h"
@@ -862,6 +863,10 @@ static esp_err_t scan_get_handler(httpd_req_t *req)
 
 static esp_err_t provision_post_handler(httpd_req_t *req)
 {
+    if (!web_origin_request_allowed(req)) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        return httpd_resp_sendstr(req, "Cross-site request rejected");
+    }
     char content[HTTP_PROVISION_BUFFER_SIZE];
     int ret = httpd_req_recv(req, content, sizeof(content) - 1);
     if (ret <= 0) {
@@ -1564,6 +1569,10 @@ static esp_err_t mqtt_config_get_handler(httpd_req_t *req)
 
 static esp_err_t mqtt_config_post_handler(httpd_req_t *req)
 {
+    if (!web_origin_request_allowed(req)) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        return httpd_resp_sendstr(req, "Cross-site request rejected");
+    }
     char content[HTTP_MQTT_CONFIG_BUFFER_SIZE];
     int ret = httpd_req_recv(req, content, sizeof(content) - 1);
     if (ret <= 0) {
@@ -1832,6 +1841,10 @@ static esp_err_t update_get_handler(httpd_req_t *req)
 
 static esp_err_t update_post_handler(httpd_req_t *req)
 {
+    if (!web_origin_request_allowed(req)) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        return httpd_resp_sendstr(req, "Cross-site request rejected");
+    }
     esp_ota_handle_t ota_handle = 0;
     const esp_partition_t *update_partition = NULL;
     const esp_partition_t *configured = esp_ota_get_boot_partition();
@@ -2029,6 +2042,10 @@ static esp_err_t update_check_handler(httpd_req_t *req)
 // be one of the recent releases reported by /update/check.
 static esp_err_t update_github_post_handler(httpd_req_t *req)
 {
+    if (!web_origin_request_allowed(req)) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        return httpd_resp_sendstr(req, "Cross-site request rejected");
+    }
     char version[FW_UPDATE_VERSION_LEN] = {0};
     char query[96];
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
@@ -2070,6 +2087,10 @@ static esp_err_t toggle_post(httpd_req_t *req, void (*set)(bool), bool (*get)(vo
 // POST /update/auto_check?enabled=0|1 — turn the 12-hourly release check on or off.
 static esp_err_t update_auto_check_post_handler(httpd_req_t *req)
 {
+    if (!web_origin_request_allowed(req)) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        return httpd_resp_sendstr(req, "Cross-site request rejected");
+    }
     return toggle_post(req, firmware_update_set_auto_check, firmware_update_get_auto_check);
 }
 
@@ -2087,12 +2108,20 @@ static void set_usage_report(bool enabled)
 // POST /usage_report?enabled=0|1 — turn anonymous usage reporting on or off.
 static esp_err_t usage_report_post_handler(httpd_req_t *req)
 {
+    if (!web_origin_request_allowed(req)) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        return httpd_resp_sendstr(req, "Cross-site request rejected");
+    }
     return toggle_post(req, set_usage_report, usage_report_get_enabled);
 }
 
 // POST /reboot — restart the device.
 static esp_err_t reboot_post_handler(httpd_req_t *req)
 {
+    if (!web_origin_request_allowed(req)) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        return httpd_resp_sendstr(req, "Cross-site request rejected");
+    }
     ESP_LOGI(TAG, "Reboot requested via web UI");
 
     send_json(req, "{\"success\":true,\"message\":\"Restarting\"}");
@@ -2108,6 +2137,10 @@ static esp_err_t reboot_post_handler(httpd_req_t *req)
 // entity_id scheme. The device is unreachable from here on, same as /reboot.
 static esp_err_t ha_reset_post_handler(httpd_req_t *req)
 {
+    if (!web_origin_request_allowed(req)) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        return httpd_resp_sendstr(req, "Cross-site request rejected");
+    }
     ESP_LOGI(TAG, "Home Assistant entity reset requested via web UI");
 
     if (!mqtt_discovery_reset_start()) {
@@ -2231,6 +2264,10 @@ static esp_err_t unknown_msgs_json_handler(httpd_req_t *req)
 
 static esp_err_t unknown_msgs_clear_handler(httpd_req_t *req)
 {
+    if (!web_origin_request_allowed(req)) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        return httpd_resp_sendstr(req, "Cross-site request rejected");
+    }
     char buf[32];
     int remaining = req->content_len;
     while (remaining > 0) {
@@ -2677,6 +2714,10 @@ static const httpd_uri_t provision_uri = {
 
 static esp_err_t chlor_target_post_handler(httpd_req_t *req)
 {
+    if (!web_origin_request_allowed(req)) {
+        httpd_resp_set_status(req, "403 Forbidden");
+        return httpd_resp_sendstr(req, "Cross-site request rejected");
+    }
     // Non-simple custom header prevents cross-origin HTML form submissions.
     char header[4], query[32], kind[8], body[24];
     if (wifi_is_provisioning_active() ||

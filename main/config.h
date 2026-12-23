@@ -32,6 +32,7 @@
 #define HTTP_MAX_URI_HANDLERS          32      // Includes experimental BLE endpoints; spare for growth
 #define HTTP_RECV_TIMEOUT_SEC          10      // Timeout for receiving requests
 #define HTTP_SEND_TIMEOUT_SEC          10      // Timeout for sending responses
+#define WEB_ORIGIN_HEADER_MAX          96
 #define HTTP_STACK_SIZE                8192    // Stack size for HTTP server task
 
 // TCP Bridge

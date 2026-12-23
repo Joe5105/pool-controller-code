@@ -15,6 +15,7 @@ idf_component_register(
         "mqtt_commands.c"
         "web_handlers.c"
         "web_log.c"
+        "web_origin.c"
         "tcp_bridge.c"
         "framing.c"
         "lighting_colors.c"
