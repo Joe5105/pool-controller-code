@@ -43,12 +43,33 @@ static void framing_resync_one_byte(framing_buffer_t *fb, uint8_t *out_frame, in
     fb->len--;
 }
 
+static const char *const FRAMING_RESULT_NAMES[FRAMING_RESULT_COUNT] = {
+    [FRAMING_NEED_MORE_DATA]      = "need_more_data",
+    [FRAMING_NO_START_BYTE]       = "no_start",
+    [FRAMING_BAD_HEADER_CHECKSUM] = "header_checksum",
+    [FRAMING_BAD_FRAME_TYPE]      = "bad_frame_type",
+    [FRAMING_BAD_LENGTH]          = "bad_length",
+    [FRAMING_BAD_END_BYTE]        = "bad_end",
+    [FRAMING_BAD_DATA_CHECKSUM]   = "data_checksum",
+    [FRAMING_FRAME_READY]         = "frame_ready",
+    [FRAMING_BUFFER_OVERFLOW]     = "buffer_overflow",
+};
+
+const char *framing_result_name(framing_result_t result, char *buf, size_t buf_size)
+{
+    if ((unsigned)result < FRAMING_RESULT_COUNT && FRAMING_RESULT_NAMES[result]) {
+        return FRAMING_RESULT_NAMES[result];
+    }
+    snprintf(buf, buf_size, "result_%d", (int)result);
+    return buf;
+}
+
 framing_packet_type_t framing_classify_packet(uint8_t frame_type_hi, uint8_t frame_type_lo)
 {
-    if (frame_type_hi == 0x80 && frame_type_lo == 0x00) {
+    if (frame_type_hi == FRAMING_TYPE_WITH_DATA && frame_type_lo == 0x00) {
         return FRAME_WITH_DATA;
     }
-    if (frame_type_hi == 0x00 && frame_type_lo == 0x00) {
+    if (frame_type_hi == FRAMING_TYPE_NO_DATA && frame_type_lo == 0x00) {
         return FRAME_NO_DATA;
     }
     return FRAME_INVALID;
@@ -66,23 +87,70 @@ static bool is_secret_frame(const uint8_t *frame, int len)
 
 int framing_format_hex(const uint8_t *frame, int len, char *out, size_t out_size)
 {
+    return framing_format_hex_prefix(frame, len, len, out, out_size);
+}
+
+int framing_format_hex_prefix(const uint8_t *frame, int frame_len, int n,
+                              char *out, size_t out_size)
+{
     if (out_size == 0) {
         return 0;
     }
 
-    // The value runs up to the data checksum (len - 2), which is left visible
-    bool secret = is_secret_frame(frame, len);
+    // The value runs up to the data checksum (frame_len - 2), which is left
+    // visible. With no value byte among the n there is nothing to mask, and
+    // the bytes the check reads may not be there.
+    bool secret = n > FRAMING_SECRET_VALUE_OFFSET && is_secret_frame(frame, frame_len);
     size_t pos = 0;
-    for (int i = 0; i < len && pos + 3 < out_size; i++) {
-        if (secret && i >= FRAMING_SECRET_VALUE_OFFSET && i < len - 2) {
-            memcpy(&out[pos], "** ", 3);
+    for (int i = 0; i < n && pos + FRAMING_HEX_CHARS_PER_BYTE < out_size; i++) {
+        if (secret && i >= FRAMING_SECRET_VALUE_OFFSET && i < frame_len - 2) {
+            memcpy(&out[pos], "** ", FRAMING_HEX_CHARS_PER_BYTE);
         } else {
             snprintf(&out[pos], out_size - pos, "%02X ", frame[i]);
         }
-        pos += 3;
+        pos += FRAMING_HEX_CHARS_PER_BYTE;
     }
     out[pos] = '\0';
     return (int)pos;
+}
+
+int framing_build(uint16_t dst, uint8_t cmd, const uint8_t *payload, int n,
+                  uint8_t *out, size_t out_size)
+{
+    bool with_data = payload != NULL;
+    if (with_data && n < 0) {
+        return -1;
+    }
+    int len = with_data ? FRAMING_MIN_DATA_LEN + n : FRAMING_NO_DATA_LEN;
+    if (len > UINT8_MAX || len > (int)out_size) {
+        return -1;
+    }
+
+    out[0] = FRAMING_START_BYTE;
+    out[1] = ADDR_HI(ADDR_SELF);
+    out[2] = ADDR_LO(ADDR_SELF);
+    out[3] = ADDR_HI(dst);
+    out[4] = ADDR_LO(dst);
+    out[5] = with_data ? FRAMING_TYPE_WITH_DATA : FRAMING_TYPE_NO_DATA;
+    out[6] = 0x00;
+    out[7] = cmd;
+    out[8] = (uint8_t)len;
+    uint8_t sum = 0;
+    for (int i = 0; i < FRAMING_PAYLOAD_OFFSET - 1; i++) {
+        sum += out[i];
+    }
+    out[FRAMING_PAYLOAD_OFFSET - 1] = sum;
+
+    if (with_data) {
+        memcpy(&out[FRAMING_PAYLOAD_OFFSET], payload, n);
+        sum = 0;
+        for (int i = 0; i < n; i++) {
+            sum += payload[i];
+        }
+        out[len - 2] = sum;
+    }
+    out[len - 1] = FRAMING_END_BYTE;
+    return len;
 }
 
 void framing_init(framing_buffer_t *fb)
@@ -113,15 +181,15 @@ framing_result_t framing_process_next(framing_buffer_t *fb, uint8_t *out_frame, 
 
     // Need at least minimum message: START + SRC + DST + FRAME_TYPE + CMD + LEN + HCHK + END = 11 bytes
     // (the smallest valid frame has zero payload bytes and no separate data
-    // checksum byte - see the msg_len == 11 special case below)
-    if (fb->len < 11) {
+    // checksum byte - see the FRAMING_NO_DATA_LEN case below)
+    if (fb->len < FRAMING_NO_DATA_LEN) {
         return FRAMING_NEED_MORE_DATA;
     }
 
-    // Find start byte (0x02)
+    // Find start byte
     int start_idx = -1;
     for (int i = 0; i < fb->len; i++) {
-        if (fb->buffer[i] == 0x02) {
+        if (fb->buffer[i] == FRAMING_START_BYTE) {
             start_idx = i;
             break;
         }
@@ -193,14 +261,14 @@ framing_result_t framing_process_next(framing_buffer_t *fb, uint8_t *out_frame, 
     // payload).
     int msg_len = fb->buffer[8];
     if (packet_type == FRAME_NO_DATA) {
-        if (msg_len != 11) {
+        if (msg_len != FRAMING_NO_DATA_LEN) {
             ESP_LOGW(TAG, "Invalid length field for frame with no data: 0x%02X (%d), expected 0x0B (11), resyncing by 1 byte",
                      msg_len, msg_len);
             framing_resync_one_byte(fb, out_frame, out_len, MIN(fb->len, FRAMING_HEADER_CAPTURE_LEN));
             return FRAMING_BAD_LENGTH;
         }
     } else {
-        if (msg_len < 12 || msg_len > BUS_MESSAGE_MAX_SIZE) {
+        if (msg_len < FRAMING_MIN_DATA_LEN || msg_len > BUS_MESSAGE_MAX_SIZE) {
             ESP_LOGW(TAG, "Invalid length field for frame with data: 0x%02X (%d), expected >= 0x0C (12), resyncing by 1 byte",
                      msg_len, msg_len);
             framing_resync_one_byte(fb, out_frame, out_len, MIN(fb->len, FRAMING_HEADER_CAPTURE_LEN));

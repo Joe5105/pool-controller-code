@@ -8,7 +8,7 @@
 #include "filter_pump_type.h"
 #include "pump_telemetry.h"
 #include "esp_log.h"
-#include <stdlib.h>
+#include "freertos/task.h"
 #include <string.h>
 #include <inttypes.h>
 
@@ -27,8 +27,8 @@ static const char *TAG = "MSG_DECODER";
 #define UINT16_LE(ptr, offset) ((uint16_t)((ptr)[(offset)] | ((ptr)[(offset)+1] << 8)))
 
 // Read 32-bit little-endian value from buffer at offset
-#define UINT32_LE(ptr, offset) ((uint32_t)((ptr)[(offset)] | ((ptr)[(offset)+1] << 8) | \
-                                            ((ptr)[(offset)+2] << 16) | ((ptr)[(offset)+3] << 24)))
+#define UINT32_LE(ptr, offset) ((uint32_t)(ptr)[(offset)] | ((uint32_t)(ptr)[(offset)+1] << 8) | \
+                                ((uint32_t)(ptr)[(offset)+2] << 16) | ((uint32_t)(ptr)[(offset)+3] << 24))
 
 // ======================================================
 // Undocumented-payload recording
@@ -52,125 +52,35 @@ static inline void record_undocumented(const uint8_t *data, int len)
     unknown_buffer_record(data, len, UNKNOWN_REASON_UNDOCUMENTED_PAYLOAD);
 }
 
-// ======================================================
-// Helper function for pattern matching
-// ======================================================
-
-/**
- * Match data against a hex string pattern (e.g. "02 00 50 FF FF")
- * Returns true if data matches pattern
- */
-static bool match_pattern(const uint8_t *data, int data_len, const char *pattern)
+// Milliseconds since boot, from the tick count (wraps with it)
+static inline uint32_t now_ms(void)
 {
-    int data_idx = 0;
-    const char *p = pattern;
-
-    while (*p && data_idx < data_len) {
-        // Skip whitespace
-        while (*p == ' ' || *p == '\t') p++;
-        if (!*p) break;
-
-        // Parse two hex digits
-        if (!*p || !*(p + 1)) return false;  // Need 2 hex digits
-
-        char hex[3] = {p[0], p[1], 0};
-        unsigned long expected = strtoul(hex, NULL, 16);
-
-        if (data[data_idx] != (uint8_t)expected) {
-            return false;
-        }
-
-        data_idx++;
-        p += 2;
-    }
-
-    return true;  // All pattern bytes matched
+    return xTaskGetTickCount() * portTICK_PERIOD_MS;
 }
 
-// ======================================================
-// Message type patterns (as hex strings for readability)
-// ======================================================
+// Source address of a frame (bytes 1-2, big-endian), e.g. 0x0050.
+static inline uint16_t frame_src(const uint8_t *data)
+{
+    return addr_from_bytes(data[1], data[2]);
+}
 
-// Device status (CMD 0x12) is dispatched on the CMD byte in dispatch_message()
-// and routed by source address in handle_device_status() — the payload
-// layout differs per device. See PROTOCOL.md command `0x12`.
+// Big enough for any frame or payload as hex: "XX " per byte plus the NUL.
+#define HEX_BUF_SIZE (3 * BUS_MESSAGE_MAX_SIZE + 1)
 
-// Register data (CMD 0x38) is dispatched source-agnostically in
-// dispatch_message() — see PROTOCOL.md command `0x38`. Routing is by
-// (reg_id, slot) via REGISTER_HANDLERS, independent of the source device.
-
-// Message type patterns (messages start with 0x02, end with 0x03)
-// 50 Main Controller (Connect 10)
-static const char *MSG_TYPE_TEMP_SETTING =          "02 00 50 FF FF 80 00 17 10 F7";
-static const char *MSG_TYPE_CONFIG =                "02 00 50 FF FF 80 00 26 0E 04";
-static const char *MSG_TYPE_MODE =                  "02 00 50 FF FF 80 00 14 0D F1";
-static const char *MSG_TYPE_CHANNELS =              "02 00 50 00 6F 80 00 0D 0D 5B";
-static const char *MSG_TYPE_CHANNEL_STATUS =        "02 00 50 FF FF 80 00 0B 25 00";
-static const char *MSG_TYPE_LIGHT_CONFIG =          "02 00 50 FF FF 80 00 06 0E E4";
-static const char *MSG_TYPE_CONTROLLER_TIME =       "02 00 50 FF FF 80 00 FD 0F DC";
-static const char *MSG_TYPE_TOUCHSCREEN_UNKNOWN3 =  "02 00 50 FF FF 80 00 05 0D E2";
-
-// Heater commands (Touchscreen 0x0050 -> All Heaters 0x007F), sent as a pair
-// whenever the Touchscreen switches the heater. See PROTOCOL.md commands `0x1A`
-// and `0x41`.
-static const char *MSG_TYPE_HEATER_TOGGLE_CMD =     "02 00 50 00 7F 00 00 1A 0B F6";
-static const char *MSG_TYPE_HEATER_TARGET_STATE =    "02 00 50 00 7F 80 00 41 0E A0";
-
-// Water temperature reading (CMD 0x16) is dispatched source-agnostically in
-// dispatch_message() — see PROTOCOL.md command `0x16`. Observed from the
-// Connect 8/10 Controller (0x0062, LEN 0x0E, 2-byte payload temp1+temp2),
-// and the heater devices — Genus 0x0070, Viron 0x0071, HiNRG 0x0072 and
-// ICI 0x0074 (LEN 0x0D, 1-byte payload temp1 only).
-
-// 62 Connect 8/10 Controller
-static const char *MSG_TYPE_CONTROLLER_UNKNOWN2B =  "02 00 62 00 50 80 00 2B 0E 6D";
-
-// 70 Genus Heater (Active i25 Evo)
-static const char *MSG_TYPE_GENUS_HEATER_TEMP_SETTING = "02 00 70 FF FF 80 00 17 0E 15";
-
-// 71 AstralPool Viron Gas Heater
-// CMD 0x16 (temperature reading) is handled by the source-agnostic handler above.
-static const char *MSG_TYPE_VIRON_HEATER_TEMP_SETTING = "02 00 71 FF FF 80 00 17 0E 16";
-
-// 72 AstralPool HiNRG Gas Heater
-// CMD 0x16 (temperature reading) is handled by the source-agnostic handler above.
-static const char *MSG_TYPE_HINRG_HEATER_TEMP_SETTING = "02 00 72 FF FF 80 00 17 0E 17";
-
-// 74 AstralPool ICI Gas Heater (Astral/Fluidra ICI 400B NG)
-// CMD 0x16 (temperature reading) is handled by the source-agnostic handler above.
-static const char *MSG_TYPE_ICI_HEATER_TEMP_SETTING = "02 00 74 FF FF 80 00 17 0E 19";
-
-// Chlorinator setpoints (CMD 0x1D) and readings (CMD 0x1F) are dispatched
-// source-agnostically in dispatch_message() — see PROTOCOL.md commands `0x1D`
-// and `0x1F`. Same payload shape from both 0x0090 RolaChem and 0x0084 Viron.
-
-// Set channel state (CMD 0x0F) is dispatched source-agnostically in
-// dispatch_message() — see PROTOCOL.md command `0x0F`. The Touchscreen does
-// not validate the source address at all: 0x0084 (Viron) and 0x0081 (VX 11S
-// v3) are confirmed chlorinator sources on the bus, the Connect 8/10 (0x0062)
-// sends it for its Cleaning button, and this firmware originates it
-// unconditionally as its own 0xAC1D.
-
-// Internet Gateway info (CMD 0x37) is dispatched on the CMD byte in
-// dispatch_message() and routed by its item ID (byte 10) in
-// handle_gateway_info() — see PROTOCOL.md command `0x37`. Variants of
-// different items can share a LENGTH (comms status and firmware version are
-// both 0x0F), so the LENGTH byte can't tell them apart.
-
-// Register read request (CMD 0x39) is dispatched source-agnostically in
-// dispatch_message() — see PROTOCOL.md command `0x39`. Observed from the
-// Internet Gateway (0x00F0) and the Genus Heater (0x0070); payload shape
-// `{reg_id, slot_id}` is identical.
-
-// Temperature setpoint command (CMD 0x19) is dispatched source-agnostically
-// in dispatch_message() — see PROTOCOL.md command `0x19`. Slot byte (payload[0])
-// selects Pool/Spa (0x01/0x02, 3-byte payload from 0x00F0 Gateway) or heater
-// pair (0x03, 5-byte payload from 0x0050 Touch Screen to 0x007F).
-
-// A0 Viron Pump Telemetry
-static const char *MSG_TYPE_PUMP_SPEED =              "02 00 A0 FF FF 80 00 3B 0E 69";
-static const char *MSG_TYPE_PUMP_SPEED_V2 =           "02 00 A0 FF FF 80 00 3B 10 6B";
-static const char *MSG_TYPE_PUMP_BUTTONS =            "02 00 A0 FF FF 80 00 1B 0D 48";
+/**
+ * Format bytes as space-separated hex ("7F 02 00 81"), with no trailing space,
+ * into out (out_size >= 1). Output that doesn't fit is truncated at a byte
+ * boundary. Returns out, for use directly as a log argument.
+ */
+static const char *format_hex_bytes(const uint8_t *bytes, int n, char *out, size_t out_size)
+{
+    size_t pos = 0;
+    out[0] = '\0';
+    for (int i = 0; i < n && pos + 3 < out_size; i++) {
+        pos += snprintf(&out[pos], out_size - pos, i ? " %02X" : "%02X", bytes[i]);
+    }
+    return out;
+}
 
 // ======================================================
 // Lookup tables and constants
@@ -227,91 +137,28 @@ static const int GAS_HEATER_BITMASK_FUNCTIONAL_STATUS =         0x1F;
  * @param type_code Channel type code (0x00-0x12, 0xFD, 0xFE)
  * @return Channel type name, or "Unknown" if not found
  */
-const char* get_channel_type_name(channel_type_t type_code) {
+// Name of a documented channel type (see PROTOCOL.md 0x0B "Channel Types"),
+// or NULL for any other code
+static const char *find_channel_type_name(channel_type_t type_code) {
     for (int i = 0; i < CHANNEL_TYPE_TABLE_SIZE; i++) {
         if (CHANNEL_TYPE_TABLE[i].code == type_code) {
             return CHANNEL_TYPE_TABLE[i].name;
         }
     }
-    return "Unknown";
+    return NULL;
 }
 
-// True if type_code is one of the documented channel types (see PROTOCOL.md
-// 0x0B "Channel Types"). Used to flag undocumented type codes for research.
+const char* get_channel_type_name(channel_type_t type_code) {
+    const char *name = find_channel_type_name(type_code);
+    return name ? name : "Unknown";
+}
+
+// True if type_code is one of the documented channel types. Used to flag
+// undocumented type codes for research.
 static bool channel_type_is_known(channel_type_t type_code) {
-    for (int i = 0; i < CHANNEL_TYPE_TABLE_SIZE; i++) {
-        if (CHANNEL_TYPE_TABLE[i].code == type_code) {
-            return true;
-        }
-    }
-    return false;
+    return find_channel_type_name(type_code) != NULL;
 }
 
-// Command byte name lookup table — used to annotate unhandled messages in logs.
-// Some CMD bytes are source-dependent (e.g. 0x12 from 0x0050 vs 0x00F0 vs
-// 0x0062); the labels here are generic. See PROTOCOL.md for the full
-// per-source semantics.
-typedef struct {
-    uint8_t cmd;
-    const char *name;
-} cmd_name_entry_t;
-
-static const cmd_name_entry_t CMD_NAME_TABLE[] = {
-    {0x05, "Touchscreen Unknown 3"},
-    {0x06, "Lighting Zone Config"},
-    {0x07, "Lighting Zone Color"},
-    {0x0A, "Firmware Version"},
-    {0x0B, "Channel Status"},
-    {0x0D, "Active Channels Bitmask"},
-    {0x0F, "Set Channel State"},
-    {0x10, "Channel Toggle Cmd"},
-    {0x12, "Device Status"},
-    {0x14, "Mode"},
-    {0x15, "Mode Toggle Cmd"},
-    {0x16, "Temperature Reading"},
-    {0x17, "Temperature Setting"},
-    {0x18, "Pump Speed Command"},
-    {0x19, "Temp Set Cmd"},
-    {0x1D, "Chlorinator Setpoint"},
-    {0x1F, "Chlorinator Reading"},
-    {0x25, "Valve Sync"},
-    {0x26, "Configuration"},
-    {0x27, "Valve State"},
-    {0x29, "Valve Button"},
-    {0x2A, "Favourite Cmd"},
-    {0x2B, "Controller Heartbeat"},
-    {0x2C, "Solar Status"},
-    {0x2D, "Solar Setpoint"},
-    {0x31, "Temperature Reading (unclamped)"},
-    {0x36, "Gateway Info Request"},
-    {0x37, "Gateway Info"},
-    {0x38, "Register Response"},
-    {0x39, "Register Request"},
-    {0x3A, "Light Zone Control Cmd"},
-    {0x3C, "Light Resync Cmd"},
-    {0xFD, "Controller Day/Time"},
-};
-
-#define CMD_NAME_TABLE_SIZE (sizeof(CMD_NAME_TABLE) / sizeof(CMD_NAME_TABLE[0]))
-
-/**
- * Get a generic name for a CMD byte.
- *
- * If the CMD is in the table, returns the static table label.
- * Otherwise formats "Unknown CMD 0xXX" into the caller-supplied buffer and
- * returns a pointer to it. The buffer must be at least 20 bytes.
- *
- * Labels are intentionally generic since many CMDs are source-dependent.
- */
-static const char* get_cmd_name(uint8_t cmd, char *fallback_buf, size_t buf_size) {
-    for (int i = 0; i < CMD_NAME_TABLE_SIZE; i++) {
-        if (CMD_NAME_TABLE[i].cmd == cmd) {
-            return CMD_NAME_TABLE[i].name;
-        }
-    }
-    snprintf(fallback_buf, buf_size, "Unknown CMD 0x%02X", cmd);
-    return fallback_buf;
-}
 
 const char* multicolor_light_type_name(uint8_t type, char *fallback_buf, size_t buf_size) {
     switch (type) {
@@ -348,7 +195,7 @@ const uint8_t* multicolor_light_color_codes(uint8_t light_type, int *count) {
 }
 
 // Lighting zone preset name lookup table
-const char *LIGHT_ZONE_NAME_TABLE[] = {
+const char *const LIGHT_ZONE_NAME_TABLE[] = {
     "Pool",         // 0x00
     "Spa",          // 0x01
     "Pool & Spa",   // 0x02
@@ -358,7 +205,7 @@ const char *LIGHT_ZONE_NAME_TABLE[] = {
 };
 
 // Gas heater status names (indexed by gas_heater_status_t)
-const char *HEATER_STATUS_NAMES[] = {
+const char *const HEATER_STATUS_NAMES[] = {
     "Off",              // HEATER_OFF
     "No Flow",          // HEATER_ON_NO_FLOW
     "Igniting",         // HEATER_IGNITING
@@ -369,14 +216,14 @@ const char *HEATER_STATUS_NAMES[] = {
 };
 
 // Gas heater burner state names (indexed by gas_heater_burner_state_t)
-const char *BURNER_STATE_NAMES[] = {
+const char *const BURNER_STATE_NAMES[] = {
     "Off",      // BURNER_OFF
     "Igniting", // BURNER_IGNITING
     "Alight",   // BURNER_ALIGHT
 };
 
 // Day of week names
-const char *DAY_OF_WEEK_NAMES[] = {
+static const char *const DAY_OF_WEEK_NAMES[] = {
     "Monday",       // 0
     "Tuesday",      // 1
     "Wednesday",    // 2
@@ -416,45 +263,42 @@ static const gateway_comms_status_t GATEWAY_COMMS_STATUS[] = {
 
 const char* get_device_name(uint8_t addr_hi, uint8_t addr_lo, char *fallback_buf, size_t buf_size)
 {
-    if (addr_hi == 0xFF && addr_lo == 0xFF) return "Broadcast";
-    if (addr_hi == SELF_DEVICE_ID_HI && addr_lo == SELF_DEVICE_ID_LO) return "Pool Controller ESP32";
-    if (addr_hi == 0x00) {
-        switch (addr_lo) {
-            // Low nibble is the model within a family (upper 12 bits) — see
-            // PROTOCOL.md, Device Addresses. Names for addresses not yet seen
-            // on a bus come from the Touchscreen's own device name table.
-            case 0x40: return "Delta Lighting";
-            case 0x41: return "Connect Lite";
-            case 0x50: return "Touch Screen";
-            case 0x60: return "Relay Board";
-            case 0x61: return "Plus 4 Relay Board";
-            case 0x62: return "Connect 8/10";
-            case 0x63: return "Connect Lite Plus";
-            case 0x6F: return "Internal Channels";
-            case 0x7F: return "All Heaters";
-            case 0x70: return "Genus Heater";
-            case 0x71: return "Viron Heater";
-            case 0x72: return "HiNRG Gas Heater";
-            case 0x74: return "ICI Gas Heater";
-            case 0x80: return "VX Chlorinator TM";
-            case 0x81: return "VX 11S v3 Salt Chlorinator";
-            case 0x82: return "E-Series Chlorinator";
-            case 0x83: return "US VX Chlorinator";
-            case 0x84: return "Viron Chlorinator";
-            case 0x90: return "RolaChem";
-            case 0xA0: return "Viron XT Pump";
-            case 0xA1: return "Solar Pump";
-            case 0xA2: return "Viron Three-speed Pump";
-            case 0xB0: return "Genus II FM Receiver";
-            case 0xB1: return "Wireless Transceiver";
-            case 0xB2: return "RF Handheld Remote";
-            case 0xC0: return "Spa Remote TM";
-            case 0xC1: return "Spa Remote NT";
-            case 0xC2: return "Plus 4 Controller";
-            case 0xD0: return "Solar Controller";
-            case 0xD1: return "Solar Roof Sensor";
-            case 0xF0: return "Internet Gateway";
-        }
+    // Names for addresses not yet seen on a bus come from the Touchscreen's
+    // own device name table (see device_address.h)
+    switch (addr_from_bytes(addr_hi, addr_lo)) {
+        case ADDR_BROADCAST:              return "Broadcast";
+        case ADDR_SELF:                   return "Pool Controller ESP32";
+        case ADDR_DELTA_LIGHTING:         return "Delta Lighting";
+        case ADDR_CONNECT_LITE:           return "Connect Lite";
+        case ADDR_TOUCHSCREEN:            return "Touch Screen";
+        case ADDR_RELAY_BOARD:            return "Relay Board";
+        case ADDR_PLUS4_RELAY_BOARD:      return "Plus 4 Relay Board";
+        case ADDR_CONNECT_8_10:           return "Connect 8/10";
+        case ADDR_CONNECT_LITE_PLUS:      return "Connect Lite Plus";
+        case ADDR_INTERNAL_CHANNELS:      return "Internal Channels";
+        case ADDR_ALL_HEATERS:            return "All Heaters";
+        case ADDR_GENUS_HEATER:           return "Genus Heater";
+        case ADDR_VIRON_HEATER:           return "Viron Heater";
+        case ADDR_HINRG_GAS_HEATER:       return "HiNRG Gas Heater";
+        case ADDR_ICI_GAS_HEATER:         return "ICI Gas Heater";
+        case ADDR_VX_CHLORINATOR_TM:      return "VX Chlorinator TM";
+        case ADDR_VX11S_V3_CHLORINATOR:   return "VX 11S v3 Salt Chlorinator";
+        case ADDR_E_SERIES_CHLORINATOR:   return "E-Series Chlorinator";
+        case ADDR_US_VX_CHLORINATOR:      return "US VX Chlorinator";
+        case ADDR_VIRON_CHLORINATOR:      return "Viron Chlorinator";
+        case ADDR_ROLACHEM:               return "RolaChem";
+        case ADDR_VIRON_XT_PUMP:          return "Viron XT Pump";
+        case ADDR_SOLAR_PUMP:             return "Solar Pump";
+        case ADDR_VIRON_THREE_SPEED_PUMP: return "Viron Three-speed Pump";
+        case ADDR_GENUS_II_FM_RECEIVER:   return "Genus II FM Receiver";
+        case ADDR_WIRELESS_TRANSCEIVER:   return "Wireless Transceiver";
+        case ADDR_RF_HANDHELD_REMOTE:     return "RF Handheld Remote";
+        case ADDR_SPA_REMOTE_TM:          return "Spa Remote TM";
+        case ADDR_SPA_REMOTE_NT:          return "Spa Remote NT";
+        case ADDR_PLUS4_CONTROLLER:       return "Plus 4 Controller";
+        case ADDR_SOLAR_CONTROLLER:       return "Solar Controller";
+        case ADDR_SOLAR_ROOF_SENSOR:      return "Solar Roof Sensor";
+        case ADDR_INTERNET_GATEWAY:       return "Internet Gateway";
     }
     snprintf(fallback_buf, buf_size, "Unknown 0x%02X%02X", addr_hi, addr_lo);
     return fallback_buf;
@@ -464,7 +308,7 @@ const char* get_device_slug(uint8_t addr_hi, uint8_t addr_lo, char *buf, size_t 
 {
     if (buf_size == 0) return buf;
 
-    if (addr_hi == 0xFF && addr_lo == 0xFF) {
+    if (addr_from_bytes(addr_hi, addr_lo) == ADDR_BROADCAST) {
         snprintf(buf, buf_size, "broadcast");
         return buf;
     }
@@ -509,25 +353,6 @@ const char* get_gateway_comms_status_text(uint16_t code)
     return "Unknown";
 }
 
-bool verify_message_checksum(const uint8_t *data, int len)
-{
-    // Must have at least: 02 [10 bytes] [data] [checksum] 03
-    if (len < 13 || data[0] != 0x02 || data[len - 1] != 0x03) {
-        return false;
-    }
-
-    // Calculate checksum: sum bytes from index 10 to (len-3) inclusive
-    uint32_t sum = 0;
-    for (int i = 10; i < len - 2; i++) {
-        sum += data[i];
-    }
-
-    uint8_t calculated_checksum = sum & 0xFF;
-    uint8_t received_checksum = data[len - 2];
-
-    return (calculated_checksum == received_checksum);
-}
-
 // ======================================================
 // Message handler functions
 // ======================================================
@@ -556,154 +381,16 @@ typedef struct {
     const char *name;       // For logging
 } register_handler_t;
 
-// Forward declarations for register handlers
-static bool handle_timer(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_timer_configured(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_channel_type(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_channel_name(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_channel_state(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_light_zone_enabled(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_light_zone_state(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_light_zone_color(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_light_zone_active(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_light_zone_multicolor(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_light_zone_name(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_valve_label(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_valve_configured(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_valve_state_register(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_favourite_label(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_favourite_enable(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_active_favourite(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_temp_setpoint(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_solar_setpoint(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_heater_water_temp_register(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_water_temp_register(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_multicolor_light_type(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_channel_count(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_channel_category(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_channel_light_zone(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_valve_state(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_touchscreen_unknown3(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_heater1_state(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_separate_pool_spa_modes(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_mode_register(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_heater2_state(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_heater2_configured(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_heater1_type(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_heater_power_channel(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_chlor_statistic(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_chlor_unknown_countdown(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool handle_chlor_unknown_value(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
-static bool apply_solar_status(pool_state_t *ps, channel_state_t *ch);
-
 /**
- * Register message dispatch table
- * Entries are checked in order, first match wins
- * Only includes register ranges with confirmed behavior
+ * Command dispatch table entry, indexed by the command byte (data[7]).
+ * A NULL handler names a documented command that has no handler yet, so it is
+ * labelled in the unhandled-message log; an empty entry is an unknown command.
  */
-static const register_handler_t REGISTER_HANDLERS[] = {
-    // Timers (slot 0x04, registers 0x08-0x17 = timers 1-16)
-    {REG_ID_TIMER_0,                 REG_ID_TIMER_15,                0x04, handle_timer,                 "Timer"},
+typedef struct {
+    const char *name;
+    message_handler_fn handler;
+} cmd_entry_t;
 
-    // Timer configured flags (slot 0x03, registers 0xE8-0xF7 = timers 1-16)
-    {REG_ID_TIMER_CONFIGURED_0,      REG_ID_TIMER_CONFIGURED_15,     0x03, handle_timer_configured,      "Timer Configured"},
-
-    // Channel configuration
-    {REG_ID_CHANNEL_TYPE_0,          REG_ID_CHANNEL_TYPE_7,          0x02, handle_channel_type,          "Channel Type"},
-    {REG_ID_CHANNEL_NAME_0,          REG_ID_CHANNEL_NAME_7,          0x02, handle_channel_name,          "Channel Name"},
-    {REG_ID_CHANNEL_STATE_0,         REG_ID_CHANNEL_STATE_7,         0x02, handle_channel_state,         "Channel State"},
-
-    // Channel -> light zone map (slot 0x0D, registers 0xAC-0xB3 = channels 1-8): 0-based zone, 0xFF = none
-    {REG_ID_CHANNEL_LIGHT_ZONE_0,    REG_ID_CHANNEL_LIGHT_ZONE_7,    0x0D, handle_channel_light_zone,    "Channel Light Zone"},
-
-    // Lighting zones (slot 0x01, 8 zones per family)
-    {REG_ID_LIGHT_ZONE_ENABLED_0,    REG_ID_LIGHT_ZONE_ENABLED_7,    0x01, handle_light_zone_enabled,    "Light Zone Enabled"},
-    {REG_ID_LIGHT_ZONE_MULTICOLOR_0, REG_ID_LIGHT_ZONE_MULTICOLOR_7, 0x01, handle_light_zone_multicolor, "Light Zone Multicolor"},
-    {REG_ID_LIGHT_ZONE_NAME_0,       REG_ID_LIGHT_ZONE_NAME_7,       0x01, handle_light_zone_name,       "Light Zone Name"},
-    {REG_ID_LIGHT_ZONE_STATE_0,      REG_ID_LIGHT_ZONE_STATE_7,      0x01, handle_light_zone_state,      "Light Zone State"},
-    {REG_ID_LIGHT_ZONE_COLOR_0,      REG_ID_LIGHT_ZONE_COLOR_7,      0x01, handle_light_zone_color,      "Light Zone Color"},
-    {REG_ID_LIGHT_ZONE_ACTIVE_0,     REG_ID_LIGHT_ZONE_ACTIVE_7,     0x01, handle_light_zone_active,     "Light Zone Active"},
-
-    // Valve labels (slot 0x02, registers 0xD0-0xD7 = valves 1-8)
-    {REG_ID_VALVE_LABEL_0,           REG_ID_VALVE_LABEL_7,           0x02, handle_valve_label,           "Valve Label"},
-
-    // Valve configured flags (slot 0x02, registers 0x26-0x2D = valves 1-8)
-    {REG_ID_VALVE_CONFIGURED_0,      REG_ID_VALVE_CONFIGURED_7,      0x02, handle_valve_configured,      "Valve Configured"},
-
-    // Valve states (slot 0x02, registers 0xE0-0xE7 = valves 1-8): 0x00 Off, 0x01 Auto, 0x02 On
-    {REG_ID_VALVE_STATE_0,           REG_ID_VALVE_STATE_7,           0x02, handle_valve_state_register,  "Valve State"},
-
-    // Active favourite (slot 0x03, register 0x20): CMD 0x2A value, 0xFF = none active
-    {REG_ID_ACTIVE_FAVOURITE,        REG_ID_ACTIVE_FAVOURITE,        0x03, handle_active_favourite,      "Active Favourite"},
-
-    // Favourite enable flags (slot 0x03, registers 0x21-0x28 = Pool,Spa,Fav1-6)
-    {REG_ID_FAVOURITE_ENABLE_0,      REG_ID_FAVOURITE_ENABLE_7,      0x03, handle_favourite_enable,      "Favourite Enable"},
-
-    // Water temperature mirror (slot 0x01, register 0x30)
-    {REG_ID_WATER_TEMP,              REG_ID_WATER_TEMP,              0x01, handle_water_temp_register,   "Water Temperature"},
-    {REG_ID_HEATER_WATER_TEMP,       REG_ID_HEATER_WATER_TEMP,       0x01, handle_heater_water_temp_register, "Heater Water Temperature"},
-
-    // Favourite labels (slot 0x03, registers 0x31-0x38 = Pool,Spa,Fav1-6)
-    {REG_ID_FAVOURITE_LABEL_0,       REG_ID_FAVOURITE_LABEL_7,       0x03, handle_favourite_label,       "Favourite Label"},
-
-    // Solar setpoint (slot 0x01, register 0x3A)
-    {REG_ID_SOLAR_SETPOINT,          REG_ID_SOLAR_SETPOINT,         0x01, handle_solar_setpoint,        "Solar Setpoint"},
-
-    // "Use separate pool and spa modes" setting (slot 0x00, register 0x64): 0x00=No, 0x01=Yes
-    {REG_ID_SEPARATE_POOL_SPA_MODES, REG_ID_SEPARATE_POOL_SPA_MODES, 0x00, handle_separate_pool_spa_modes, "Separate Pool/Spa Modes"},
-
-    // Pool/Spa mode (slot 0x00, register 0x65): same encoding as CMD 0x14
-    {REG_ID_MODE,                   REG_ID_MODE,                    0x00, handle_mode_register,         "Mode"},
-
-    // Heater 1 state (slot 0x00, register 0xE6) — touchscreen register-response broadcast.
-    // The CMD 0x12 broadcast from 0x0062 is the authoritative state source that updates
-    // pool_state->heaters[0]; this entry just names the register-response broadcast so it
-    // stops being logged as "Unhandled register".
-    {REG_ID_HEATER1_ONOFF,          REG_ID_HEATER1_ONOFF,          0x00, handle_heater1_state,         "Heater 1 State"},
-
-    // Heater 1 setpoints (slot 0x00, registers 0xE7=Pool, 0xE8=Spa)
-    {REG_ID_HEATER1_POOL_SETPOINT, REG_ID_HEATER1_SPA_SETPOINT, 0x00, handle_temp_setpoint,          "Heater 1 Setpoint"},
-
-    // Heater 2 state (slot 0x00, register 0xE9): 0x00=Off, 0x01=On
-    {REG_ID_HEATER2_ONOFF,         REG_ID_HEATER2_ONOFF,         0x00, handle_heater2_state,          "Heater 2 State"},
-
-    // Heater 1 type (slot 0x00, register 0xC8): none / Genus / Connect Inbuilt
-    {REG_ID_HEATER1_TYPE,          REG_ID_HEATER1_TYPE,          0x00, handle_heater1_type,           "Heater 1 Type"},
-
-    // Heater 2 configured flag (slot 0x00, register 0xCC): 0x01 = second heater configured
-    {REG_ID_HEATER2_CONFIGURED,    REG_ID_HEATER2_CONFIGURED,    0x00, handle_heater2_configured,     "Heater 2 Configured"},
-
-    // Heater power channels (slot 0x00, registers 0xCA = Heater 1, 0xCD = Heater 2)
-    {REG_ID_HEATER1_POWER_CHANNEL, REG_ID_HEATER1_POWER_CHANNEL, 0x00, handle_heater_power_channel,   "Heater 1 Power Channel"},
-    {REG_ID_HEATER2_POWER_CHANNEL, REG_ID_HEATER2_POWER_CHANNEL, 0x00, handle_heater_power_channel,   "Heater 2 Power Channel"},
-
-    // Heater 2 setpoints (slot 0x00, registers 0xEA=Pool, 0xEB=Spa)
-    {REG_ID_HEATER2_POOL_SETPOINT, REG_ID_HEATER2_SPA_SETPOINT, 0x00, handle_temp_setpoint,          "Heater 2 Setpoint"},
-
-    // Viron Chlorinator statistics (slot 0x0B, registers 0xE0-0xE6)
-    {REG_ID_CHLOR_CELL_RUNNING_TIME, REG_ID_CHLOR_CELL_RUNNING_TIME, 0x0B, handle_chlor_statistic,         "Cell Running Time"},
-    {REG_ID_CHLOR_LOW_SALT_RUNNING_TIME, REG_ID_CHLOR_LOW_SALT_RUNNING_TIME, 0x0B, handle_chlor_statistic, "Low Salt Cell Running Time"},
-    {REG_ID_CHLOR_LOWEST_PH,         REG_ID_CHLOR_LOWEST_PH,         0x0B, handle_chlor_statistic,         "Lowest pH Measured"},
-    {REG_ID_CHLOR_HIGHEST_PH,        REG_ID_CHLOR_HIGHEST_PH,        0x0B, handle_chlor_statistic,         "Highest pH Measured"},
-    {REG_ID_CHLOR_LOWEST_ORP,        REG_ID_CHLOR_LOWEST_ORP,        0x0B, handle_chlor_statistic,         "Lowest ORP Measured"},
-    {REG_ID_CHLOR_HIGHEST_ORP,       REG_ID_CHLOR_HIGHEST_ORP,       0x0B, handle_chlor_statistic,         "Highest ORP Measured"},
-    {REG_ID_CHLOR_PREV_DAY_CELL_LOAD, REG_ID_CHLOR_PREV_DAY_CELL_LOAD, 0x0B, handle_chlor_statistic,       "Previous Day Cell Load"},
-
-    // Viron Chlorinator unknowns (slot 0x0B, registers 0xE9/0xEA) — meaning
-    // unknown; log-only and always recorded as undocumented for research
-    {REG_ID_CHLOR_UNKNOWN_COUNTDOWN, REG_ID_CHLOR_UNKNOWN_COUNTDOWN, 0x0B, handle_chlor_unknown_countdown, "Unknown Countdown"},
-    {REG_ID_CHLOR_UNKNOWN_VALUE,     REG_ID_CHLOR_UNKNOWN_VALUE,     0x0B, handle_chlor_unknown_value,     "Unknown Value"},
-
-    {REG_ID_MULTICOLOR_LIGHT_TYPE, REG_ID_MULTICOLOR_LIGHT_TYPE, 0x01, handle_multicolor_light_type, "Multicolor Light Type"},
-
-    {REG_ID_CHANNEL_COUNT,         REG_ID_CHANNEL_COUNT,         0x01, handle_channel_count,         "Channel Count"},
-
-    // Channel categories (slot 0x01, registers 0xF5-0xFC = channels 1-8);
-    // only broadcast for channels that are in use
-    {REG_ID_CHANNEL_CATEGORY_0,    REG_ID_CHANNEL_CATEGORY_7,    0x01, handle_channel_category,      "Channel Category"},
-};
-
-#define REGISTER_HANDLER_COUNT (sizeof(REGISTER_HANDLERS) / sizeof(REGISTER_HANDLERS[0]))
 
 // Sensor not connected — any temperature byte with the top bit set (>= 128°C)
 // is not a real reading. CMD 0x31 reports an unwired sensor this way, with a
@@ -714,9 +401,40 @@ static inline bool temp_is_not_connected(uint8_t t) {
     return t >= TEMP_NOT_CONNECTED_MIN;
 }
 
+/**
+ * Apply retained Solar mode (CMD 0x2C) and output (0x0062 CMD 0x12) to a channel
+ * (type 0xFC). Called wherever a channel's state may be written from another
+ * source (CMD 0x0B, the channel type and channel state registers), so stale
+ * ordinary-channel data cannot overwrite either independently observed value.
+ * Caller must hold the state mutex. Returns true if the channel changed.
+ */
+static bool apply_solar_status(pool_state_t *ps, channel_state_t *ch)
+{
+    if (ch->type != CHANNEL_TYPE_SOLAR_CONTROLLER) return false;
+    bool changed = false;
+    if (ps->solar_mode_valid && ch->state != ps->solar_mode) {
+        ch->state = ps->solar_mode;
+        changed = true;
+    }
+    if (ps->solar_active_valid && ch->active != ps->solar_active) {
+        ch->active = ps->solar_active;
+        changed = true;
+    }
+    return changed;
+}
+
 // Forward declaration — definition is further down with the other registry
 // helpers, but handle_temp_reading() (below) needs to call it.
 static int find_or_insert_seen_device_locked(pool_state_t *st, uint8_t hi, uint8_t lo);
+
+// The decoder runs only on the bus task, which is the only task that writes
+// pool_state. It takes the mutex to write, so other tasks never see a
+// half-written update, but reads its own state (including for publishing)
+// without the lock or a copy: nothing else can change it underneath. Every
+// other task must take the mutex to read. state_lock() asserts that it is
+// always called from the same task, so a write added from another task fails
+// loudly instead of racing these unlocked reads.
+static TaskHandle_t s_writer_task;
 
 /**
  * Take the pool state mutex.
@@ -728,6 +446,12 @@ static int find_or_insert_seen_device_locked(pool_state_t *st, uint8_t hi, uint8
  */
 static bool state_lock(message_decoder_context_t *ctx, const char *what)
 {
+    TaskHandle_t self = xTaskGetCurrentTaskHandle();
+    if (!s_writer_task) {
+        s_writer_task = self;
+    }
+    configASSERT(self == s_writer_task);
+
     if (ctx->state_mutex && xSemaphoreTake(ctx->state_mutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
         return true;
     }
@@ -740,16 +464,11 @@ static bool state_lock(message_decoder_context_t *ctx, const char *what)
  *
  * @param ctx Message decoder context
  * @param touched Stamp last_update_ms before releasing
- * @param snapshot_out If non-NULL, receives a copy of the state (taken after
- *                     the stamp) for publishing once the mutex is released
  */
-static void state_unlock(message_decoder_context_t *ctx, bool touched, pool_state_t *snapshot_out)
+static void state_unlock(message_decoder_context_t *ctx, bool touched)
 {
     if (touched) {
-        ctx->pool_state->last_update_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
-    }
-    if (snapshot_out) {
-        *snapshot_out = *ctx->pool_state;
+        ctx->pool_state->last_update_ms = now_ms();
     }
     xSemaphoreGive(ctx->state_mutex);
 }
@@ -762,32 +481,28 @@ static void state_unlock(message_decoder_context_t *ctx, bool touched, pool_stat
 
 /**
  * Clear pH/ORP readings that have gone stale, and publish the change.
- *
- * noinline keeps its pool_state_t snapshot out of decode_message()'s frame,
- * where it would sit on the stack alongside the handlers' own snapshots.
  */
-static __attribute__((noinline)) void expire_chlor_readings(message_decoder_context_t *ctx)
+static void expire_chlor_readings(message_decoder_context_t *ctx)
 {
     pool_state_t *state = ctx->pool_state;
-    uint32_t now_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
+    uint32_t now = now_ms();
     bool cleared = false;
-    pool_state_t snapshot;
     if (!state_lock(ctx, "chlorinator reading expiry")) return;
-    if (state->ph_valid && now_ms - state->ph_reading_ms >= CHLOR_READING_STALE_MS) {
+    if (state->ph_valid && now - state->ph_reading_ms >= CHLOR_READING_STALE_MS) {
         state->ph_valid = false;
         cleared = true;
     }
-    if (state->orp_valid && now_ms - state->orp_reading_ms >= CHLOR_READING_STALE_MS) {
+    if (state->orp_valid && now - state->orp_reading_ms >= CHLOR_READING_STALE_MS) {
         state->orp_valid = false;
         cleared = true;
     }
-    state_unlock(ctx, cleared, cleared ? &snapshot : NULL);
+    state_unlock(ctx, cleared);
     if (!cleared) return;
 
     ESP_LOGI(TAG, "Chlorinator readings stale (none for %d s) - cleared",
              CHLOR_READING_STALE_MS / 1000);
     if (ctx->enable_mqtt) {
-        mqtt_publish_chlorinator(&snapshot);
+        mqtt_publish_chlorinator(ctx->pool_state);
     }
 }
 
@@ -801,38 +516,67 @@ static __attribute__((noinline)) void expire_chlor_readings(message_decoder_cont
 
 /**
  * Zero pump speed/power readings that have gone stale, and publish the change.
- *
- * noinline keeps its pool_state_t snapshot out of decode_message()'s frame,
- * where it would sit on the stack alongside the handlers' own snapshots.
  */
-static __attribute__((noinline)) void expire_pump_readings(message_decoder_context_t *ctx)
+static void expire_pump_readings(message_decoder_context_t *ctx)
 {
     pool_state_t *state = ctx->pool_state;
-    uint32_t now_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
+    uint32_t now = now_ms();
     bool cleared = false;
-    pool_state_t snapshot;
     if (!state_lock(ctx, "pump reading expiry")) return;
     if (state->pump_telemetry_seen &&
         (state->pump_speed != 0 || state->pump_power_watts != 0) &&
-        now_ms - state->pump_reading_ms >= PUMP_READING_STALE_MS) {
+        now - state->pump_reading_ms >= PUMP_READING_STALE_MS) {
         state->pump_speed = 0;
         state->pump_power_watts = 0;
         cleared = true;
     }
-    state_unlock(ctx, cleared, cleared ? &snapshot : NULL);
+    state_unlock(ctx, cleared);
     if (!cleared) return;
 
     ESP_LOGI(TAG, "Pump readings stale (none for %d s) - zeroed",
              PUMP_READING_STALE_MS / 1000);
     if (ctx->enable_mqtt) {
-        mqtt_publish_pump(&snapshot);
+        mqtt_publish_pump(ctx->pool_state);
+    }
+}
+
+// A VX 11S v3 repeats CMD 0x1C once a minute, in its regular status cycle, for
+// as long as a Safety Backwash runs, and may send nothing when the run ends. 150 s
+// is two and a half cycles: one garbled 0x1C does not end the backwash, since
+// the next one arrives ~120 s after the last good one.
+#define BACKWASH_TIMEOUT_MS (150 * 1000)
+
+/**
+ * Turn the backwash state off once no CMD 0x1C has arrived for
+ * BACKWASH_TIMEOUT_MS, and publish the change.
+ */
+static void expire_backwash(message_decoder_context_t *ctx)
+{
+    pool_state_t *state = ctx->pool_state;
+    uint32_t now = now_ms();
+    bool cleared = false;
+    uint32_t silent_ms = 0;
+    if (!state_lock(ctx, "backwash expiry")) return;
+    if (state->backwash_active) {
+        silent_ms = now - state->backwash_last_ms;
+        if (silent_ms >= BACKWASH_TIMEOUT_MS) {
+            state->backwash_active = false;
+            cleared = true;
+        }
+    }
+    state_unlock(ctx, cleared);
+    if (!cleared) return;
+
+    ESP_LOGI(TAG, "Safety backwash - ended (no CMD 0x1C for %.1f s)", silent_ms / 1000.0);
+    if (ctx->enable_mqtt) {
+        mqtt_publish_backwash(ctx->pool_state);
     }
 }
 
 /**
  * Handler: Water temperature reading (CMD 0x16 and CMD 0x31)
  *
- * Source-agnostic and dispatched on the CMD byte. The two CMDs carry the same
+ * Source-agnostic. The two CMDs carry the same
  * `{temp1, temp2}` field layout; the only practical difference is the
  * "sensor not connected" encoding:
  *  - CMD 0x16: a sensor that is not connected reads `0x00`, the same as a
@@ -872,7 +616,6 @@ static bool handle_temp_reading(
     int sensor_count = (payload_len >= 2) ? 2 : 1;
     bool connected[2] = {false, false};
 
-    pool_state_t snapshot;
     if (!state_lock(ctx, "temp reading")) return true;
 
     int dev_idx = find_or_insert_seen_device_locked(ctx->pool_state, data[1], data[2]);
@@ -908,7 +651,7 @@ static bool handle_temp_reading(
 
     bool publish = is_canonical && dev;
     bool publish_temp2 = publish && !dev->single_sensor_source && sensor_count == 2;
-    state_unlock(ctx, is_canonical, is_canonical ? &snapshot : NULL);
+    state_unlock(ctx, is_canonical);
 
     char t_buf[2][24];
     for (int i = 0; i < sensor_count; i++) {
@@ -923,9 +666,9 @@ static bool handle_temp_reading(
     }
 
     if (ctx->enable_mqtt && publish) {
-        mqtt_publish_temperature_reading(&snapshot, dev_idx, 1);
+        mqtt_publish_temperature_reading(ctx->pool_state, dev_idx, 1);
         if (publish_temp2) {
-            mqtt_publish_temperature_reading(&snapshot, dev_idx, 2);
+            mqtt_publish_temperature_reading(ctx->pool_state, dev_idx, 2);
         }
     }
 
@@ -963,7 +706,6 @@ static bool handle_temp_setpoint(
     ESP_LOGI(TAG, "%s Heater %d %s setpoint - %d°C", addr_info,
              heater_idx + 1, is_pool ? "Pool" : "Spa", temp_c);
 
-    pool_state_t state_snapshot;
     if (!state_lock(ctx, "temp setpoint")) return true;
     pool_heater_t *heater = &ctx->pool_state->heaters[heater_idx];
     if (is_pool) {
@@ -975,10 +717,10 @@ static bool handle_temp_setpoint(
         heater->spa_setpoint_f  = temp_c * 9 / 5 + 32;
         heater->spa_setpoint_valid = true;
     }
-    state_unlock(ctx, true, &state_snapshot);
+    state_unlock(ctx, true);
 
     if (ctx->enable_mqtt) {
-        mqtt_publish_heater_setpoints(&state_snapshot, heater_idx);
+        mqtt_publish_heater_setpoints(ctx->pool_state, heater_idx);
     }
 
     return true;
@@ -1055,9 +797,12 @@ static bool handle_heater_water_temp_register(
 }
 
 /**
- * Handler: Heater 1 state register-response broadcast
- * Register 0xE6, Slot 0x00. Log-only — authoritative state still flows through
- * the CMD 0x12 path (handle_heater) which updates pool_state->heaters[0].
+ * Handler: Heater 1 state
+ * Register 0xE6, Slot 0x00 (0x00=Off, 0x01=On): the on/off setting, the
+ * register the Heater 1 switch writes. Answered by the Touchscreen, or by a
+ * Genus (smart-control) heater itself. A Connect Inbuilt heater's CMD 0x12
+ * bit from the Connect 8/10 is not the setting but whether the output is
+ * energised (heaters[0].heating): it drops at the setpoint while this stays On.
  */
 static bool handle_heater1_state(
     const uint8_t *data, int len,
@@ -1075,6 +820,15 @@ static bool handle_heater1_state(
     // Only Off (0x00) and On (0x01) are documented; flag anything else for research.
     if (state >= 0x02) {
         record_undocumented(data, len);
+    }
+
+    if (!state_lock(ctx, "heater 1 state")) return true;
+    ctx->pool_state->heaters[0].on = (state != 0);
+    ctx->pool_state->heaters[0].valid = true;
+    state_unlock(ctx, true);
+
+    if (ctx->enable_mqtt) {
+        mqtt_publish_heater(ctx->pool_state, 0);
     }
 
     return true;
@@ -1103,16 +857,15 @@ static bool handle_separate_pool_spa_modes(
         record_undocumented(data, len);
     }
 
-    pool_state_t snapshot;
     if (state_lock(ctx, "separate pool/spa modes")) {
         bool changed = !ctx->pool_state->separate_pool_spa_modes_valid ||
                        ctx->pool_state->separate_pool_spa_modes != (value != 0);
         ctx->pool_state->separate_pool_spa_modes       = (value != 0);
         ctx->pool_state->separate_pool_spa_modes_valid = true;
-        state_unlock(ctx, true, &snapshot);
+        state_unlock(ctx, true);
 
         if (changed && ctx->enable_mqtt) {
-            mqtt_publish_mode_config(&snapshot);
+            mqtt_publish_mode_config(ctx->pool_state);
         }
     }
 
@@ -1144,14 +897,13 @@ static bool handle_mode_register(
         return true;
     }
 
-    pool_state_t snapshot;
     if (!state_lock(ctx, "mode register")) return true;
     ctx->pool_state->mode = mode;
     ctx->pool_state->mode_valid = true;
-    state_unlock(ctx, true, &snapshot);
+    state_unlock(ctx, true);
 
     if (ctx->enable_mqtt) {
-        mqtt_publish_mode(&snapshot);
+        mqtt_publish_mode(ctx->pool_state);
     }
 
     return true;
@@ -1159,8 +911,8 @@ static bool handle_mode_register(
 
 /**
  * Handler: Heater 2 state
- * Register 0xE9, Slot 0x00 (0x00=Off, 0x01=On). Authoritative state source for
- * Heater 2 (heaters[1]); Heater 1 (heaters[0]) is driven by CMD 0x12 instead.
+ * Register 0xE9, Slot 0x00 (0x00=Off, 0x01=On): Heater 2's on/off setting, as
+ * 0xE6 is Heater 1's.
  */
 static bool handle_heater2_state(
     const uint8_t *data, int len,
@@ -1180,14 +932,13 @@ static bool handle_heater2_state(
         record_undocumented(data, len);
     }
 
-    pool_state_t snapshot;
     if (!state_lock(ctx, "heater 2 state")) return true;
     ctx->pool_state->heaters[1].on = (state != 0);
     ctx->pool_state->heaters[1].valid = true;
-    state_unlock(ctx, true, &snapshot);
+    state_unlock(ctx, true);
 
     if (ctx->enable_mqtt) {
-        mqtt_publish_heater(&snapshot, 1);
+        mqtt_publish_heater(ctx->pool_state, 1);
     }
 
     return true;
@@ -1216,16 +967,15 @@ static bool handle_heater2_configured(
 
     ESP_LOGI(TAG, "%s Heater 2 configured - %s", addr_info, configured ? "Yes" : "No");
 
-    pool_state_t snapshot;
     if (state_lock(ctx, "heater 2 configured")) {
         bool changed = !ctx->pool_state->heater2_configured_valid ||
                        ctx->pool_state->heater2_configured != (configured != 0);
         ctx->pool_state->heater2_configured       = (configured != 0);
         ctx->pool_state->heater2_configured_valid = true;
-        state_unlock(ctx, true, &snapshot);
+        state_unlock(ctx, true);
 
         if (changed && ctx->enable_mqtt) {
-            mqtt_publish_heater_config(&snapshot, 1);
+            mqtt_publish_heater_config(ctx->pool_state, 1);
         }
     }
 
@@ -1258,16 +1008,15 @@ static bool handle_heater1_type(
 
     ESP_LOGI(TAG, "%s Heater 1 type - %s (%d)", addr_info, name, type);
 
-    pool_state_t snapshot;
     if (state_lock(ctx, "heater 1 type")) {
         bool changed = !ctx->pool_state->heater1_type_valid ||
                        ctx->pool_state->heater1_type != type;
         ctx->pool_state->heater1_type       = type;
         ctx->pool_state->heater1_type_valid = true;
-        state_unlock(ctx, true, &snapshot);
+        state_unlock(ctx, true);
 
         if (changed && ctx->enable_mqtt) {
-            mqtt_publish_heater_config(&snapshot, 0);
+            mqtt_publish_heater_config(ctx->pool_state, 0);
         }
     }
 
@@ -1350,10 +1099,10 @@ static bool handle_chlor_statistic(
         value = UINT16_LE(payload, 2);
         switch (payload[0]) {
         case REG_ID_CHLOR_LOWEST_PH:
-            ESP_LOGI(TAG, "%s Chlorinator lowest pH measured - %.1f", addr_info, value / 10.0);
+            ESP_LOGI(TAG, "%s Chlorinator lowest pH measured - %.1f", addr_info, value / (double)CHLOR_PH_SCALE);
             break;
         case REG_ID_CHLOR_HIGHEST_PH:
-            ESP_LOGI(TAG, "%s Chlorinator highest pH measured - %.1f", addr_info, value / 10.0);
+            ESP_LOGI(TAG, "%s Chlorinator highest pH measured - %.1f", addr_info, value / (double)CHLOR_PH_SCALE);
             break;
         case REG_ID_CHLOR_LOWEST_ORP:
             ESP_LOGI(TAG, "%s Chlorinator lowest ORP measured - %" PRIu32 " mV", addr_info, value);
@@ -1366,14 +1115,13 @@ static bool handle_chlor_statistic(
     }
 
     chlor_stat_t stat = (chlor_stat_t)(payload[0] - REG_ID_CHLOR_CELL_RUNNING_TIME);
-    pool_state_t snapshot;
     if (!state_lock(ctx, "chlorinator statistic")) return true;
     ctx->pool_state->chlor_stats[stat] = value;
     ctx->pool_state->chlor_stats_valid[stat] = true;
-    state_unlock(ctx, true, &snapshot);
+    state_unlock(ctx, true);
 
     if (ctx->enable_mqtt) {
-        mqtt_publish_chlorinator(&snapshot);
+        mqtt_publish_chlorinator(ctx->pool_state);
     }
 
     return true;
@@ -1450,22 +1198,21 @@ static bool handle_multicolor_light_type(
     }
 
     bool type_changed = false;
-    pool_state_t state_snapshot;
 
     if (state_lock(ctx, "multicolor light type")) {
         type_changed = !ctx->pool_state->multicolor_light_type_valid ||
                        ctx->pool_state->multicolor_light_type != type;
         ctx->pool_state->multicolor_light_type = type;
         ctx->pool_state->multicolor_light_type_valid = true;
-        state_unlock(ctx, true, &state_snapshot);
+        state_unlock(ctx, true);
     }
 
     // The type selects the color effect list on the HA light entities, so
     // re-publish configured zones when it changes (refreshes their discovery)
     if (type_changed && ctx->enable_mqtt) {
         for (int i = 0; i < MAX_LIGHT_ZONES; i++) {
-            if (state_snapshot.lighting[i].configured) {
-                mqtt_publish_light(&state_snapshot, state_snapshot.lighting[i].zone);
+            if (ctx->pool_state->lighting[i].configured) {
+                mqtt_publish_light(ctx->pool_state, ctx->pool_state->lighting[i].zone);
             }
         }
     }
@@ -1493,7 +1240,7 @@ static bool handle_channel_count(
 
     if (state_lock(ctx, "channel count")) {
         ctx->pool_state->num_channels = count;
-        state_unlock(ctx, true, NULL);
+        state_unlock(ctx, true);
     }
 
     return true;
@@ -1593,7 +1340,6 @@ static bool handle_gas_heater_status(
     // Update state and publish. A Genus (smart-control) heater on the bus can
     // only be Heater 1: a second heater is always Connect Inbuilt, switched
     // through a controller channel rather than a device of its own.
-    pool_state_t snapshot;
     if (!state_lock(ctx, "gas heater status")) return true;
     pool_heater_t* const heater_state = &(ctx->pool_state->heaters[0]);
     heater_state->valid = true;
@@ -1608,11 +1354,11 @@ static bool handle_gas_heater_status(
     heater_state->cooling_available = cooling_available;
     heater_state->status = heater_status;
 
-    state_unlock(ctx, true, &snapshot);
+    state_unlock(ctx, true);
 
     if (ctx->enable_mqtt) {
-        mqtt_publish_heater(&snapshot, 0);
-        mqtt_publish_gas_heater(&snapshot, 0);
+        mqtt_publish_heater(ctx->pool_state, 0);
+        mqtt_publish_gas_heater(ctx->pool_state, 0);
     }
 
     return true;
@@ -1670,14 +1416,13 @@ static bool handle_genus_heater_status(
     // it (the Gateway drives it via register 0xE6, Heater 1 On/Off), as any
     // Genus (smart-control) heater on the bus must be: a second heater is
     // always Connect Inbuilt.
-    pool_state_t snapshot;
     if (!state_lock(ctx, "Genus heater status")) return true;
     ctx->pool_state->heaters[0].on = heater_on;
     ctx->pool_state->heaters[0].valid = true;
-    state_unlock(ctx, true, &snapshot);
+    state_unlock(ctx, true);
 
     if (ctx->enable_mqtt) {
-        mqtt_publish_heater(&snapshot, 0);
+        mqtt_publish_heater(ctx->pool_state, 0);
     }
 
     return true;
@@ -1727,13 +1472,12 @@ static bool handle_heater_temp_setting(
     ESP_LOGI(TAG, "%s %s setpoints - Spa=%d°C, Pool=%d°C",
              addr_info, heater_name, spa_setpoint, pool_setpoint);
 
-    pool_state_t snapshot;
     if (!state_lock(ctx, "heater device setpoints")) return true;
 
     bool heater2_known;
     bool heater2_present = heater_configured(ctx->pool_state, 1, &heater2_known);
     if (!heater2_known || heater2_present) {
-        state_unlock(ctx, false, NULL);
+        state_unlock(ctx, false);
         ESP_LOGD(TAG, "%s setpoints not applied - %s", heater_name,
                  heater2_known ? "Heater 2 configured, heater slot unknown"
                                : "heater configuration not yet known");
@@ -1755,13 +1499,13 @@ static bool handle_heater_temp_setting(
         updated = true;
     }
     if (!updated) {
-        state_unlock(ctx, false, NULL);
+        state_unlock(ctx, false);
         return true;
     }
-    state_unlock(ctx, true, &snapshot);
+    state_unlock(ctx, true);
 
     if (ctx->enable_mqtt) {
-        mqtt_publish_heater_setpoints(&snapshot, 0);
+        mqtt_publish_heater_setpoints(ctx->pool_state, 0);
     }
 
     return true;
@@ -1770,14 +1514,16 @@ static bool handle_heater_temp_setting(
 /**
  * Handler: Connect 8/10 Controller device status (CMD 0x12, source 0x0062)
  *
- * The controller's own view of Heater 1. Its heater bit is used only when
- * register 0xC8 says Heater 1 is Connect Inbuilt, i.e. powered through a
- * controller channel that the controller switches. A Genus (smart-control)
- * heater (Genus 0x0070, Viron 0x0071, HiNRG 0x0072, ICI 0x0074) reports its
- * own CMD 0x12 status, which is authoritative: this bit has been observed
- * stuck at 0 for the whole time such a heater was running (payload
- * `04 00 00`). Before 0xC8 has been received the bit is not used. Service
- * mode comes from here either way.
+ * Its heater bit says whether the controller is powering Heater 1 now
+ * (heaters[0].heating), not the heater's on/off setting (register 0xE6): with
+ * the heater On it clears when the water reaches the setpoint and sets again
+ * when it needs heat. It is used only when register 0xC8 says Heater 1 is
+ * Connect Inbuilt, i.e. powered through a controller channel that the
+ * controller switches. A Genus (smart-control) heater (Genus 0x0070, Viron
+ * 0x0071, HiNRG 0x0072, ICI 0x0074) reports its own CMD 0x12 status instead:
+ * this bit has been observed stuck at 0 for the whole time such a heater was
+ * running (payload `04 00 00`). Before 0xC8 has been received the bit is not
+ * used. Service mode comes from here either way.
  */
 static bool handle_heater(
     const uint8_t *data, int len,
@@ -1788,13 +1534,13 @@ static bool handle_heater(
     if (payload_len < 2) return false;
 
     uint8_t status = payload[1];
-    bool heater_on    = (status & 0x01) != 0;
+    bool heating      = (status & 0x01) != 0;
     bool service_mode = (status & 0x02) != 0;
     // Captured against physical stop/start: clears when Solar stops, sets in
     // Auto when the pump starts, and stays set when Auto changes to On.
     bool solar_active = (status & 0x04) != 0;
     ESP_LOGI(TAG, "%s Heater - %s, Service mode - %s, Solar output - %s",
-             addr_info, heater_on ? "On" : "Off", service_mode ? "On" : "Off",
+             addr_info, heating ? "On" : "Off", service_mode ? "On" : "Off",
              solar_active ? "Active" : "Inactive");
 
     // Flag undocumented field values for protocol research (PROTOCOL.md 0x12,
@@ -1811,13 +1557,12 @@ static bool handle_heater(
     }
 
     // Update state and publish
-    pool_state_t snapshot;
     if (!state_lock(ctx, "heater state")) return true;
     bool heater_is_ours = ctx->pool_state->heater1_type_valid &&
                           ctx->pool_state->heater1_type == HEATER1_TYPE_CONNECT_INBUILT;
     if (heater_is_ours) {
-        ctx->pool_state->heaters[0].on = heater_on;
-        ctx->pool_state->heaters[0].valid = true;
+        ctx->pool_state->heaters[0].heating = heating;
+        ctx->pool_state->heaters[0].heating_valid = true;
     }
     ctx->pool_state->service_mode = service_mode;
     ctx->pool_state->service_mode_valid = true;
@@ -1831,15 +1576,15 @@ static bool handle_heater(
             solar_channels[solar_count++] = (uint8_t)(i + 1);
         }
     }
-    state_unlock(ctx, true, &snapshot);
+    state_unlock(ctx, true);
 
     if (ctx->enable_mqtt) {
         if (heater_is_ours) {
-            mqtt_publish_heater(&snapshot, 0);
+            mqtt_publish_heater_heating(ctx->pool_state, 0);
         }
-        mqtt_publish_service_mode(&snapshot);
+        mqtt_publish_service_mode(ctx->pool_state);
         for (int i = 0; i < solar_count; i++) {
-            mqtt_publish_channel(&snapshot, solar_channels[i]);
+            mqtt_publish_channel(ctx->pool_state, solar_channels[i]);
         }
     }
 
@@ -1847,8 +1592,7 @@ static bool handle_heater(
 }
 
 /**
- * Handler: Temperature setting message — Touchscreen (0x0050) broadcast.
- * Pattern: "02 00 50 FF FF 80 00 17 10 F7"
+ * Handler: Temperature settings (CMD 0x17) — Touchscreen (0x0050) broadcast.
  *
  * This is the controller's own setpoint broadcast (carries real °C and °F for
  * both circuits). Routed to Heater 1 (heaters[0]) — the primary heater whose
@@ -1871,7 +1615,6 @@ static bool handle_temp_setting(
              addr_info, spa_set_temp_c, spa_set_temp_f, pool_set_temp_c, pool_set_temp_f);
 
     // Update state and publish
-    pool_state_t snapshot;
     if (!state_lock(ctx, "temp setting")) return true;
     pool_heater_t *heater1 = &ctx->pool_state->heaters[0];
     heater1->spa_setpoint    = spa_set_temp_c;
@@ -1880,18 +1623,17 @@ static bool handle_temp_setting(
     heater1->pool_setpoint_f = pool_set_temp_f;
     heater1->pool_setpoint_valid = true;
     heater1->spa_setpoint_valid  = true;
-    state_unlock(ctx, true, &snapshot);
+    state_unlock(ctx, true);
 
     if (ctx->enable_mqtt) {
-        mqtt_publish_heater_setpoints(&snapshot, 0);
+        mqtt_publish_heater_setpoints(ctx->pool_state, 0);
     }
 
     return true;
 }
 
 /**
- * Handler: Mode message (Spa/Pool)
- * Pattern: "02 00 50 FF FF 80 00 14 0D F1"
+ * Handler: Mode (CMD 0x14) — Spa/Pool broadcast.
  */
 static bool handle_mode(
     const uint8_t *data, int len,
@@ -1911,14 +1653,13 @@ static bool handle_mode(
     }
 
     // Update state and publish
-    pool_state_t snapshot;
     if (!state_lock(ctx, "mode")) return true;
     ctx->pool_state->mode = mode;
     ctx->pool_state->mode_valid = true;
-    state_unlock(ctx, true, &snapshot);
+    state_unlock(ctx, true);
 
     if (ctx->enable_mqtt) {
-        mqtt_publish_mode(&snapshot);
+        mqtt_publish_mode(ctx->pool_state);
     }
 
     return true;
@@ -1949,8 +1690,8 @@ static bool handle_mode_toggle_cmd(
 }
 
 /**
- * Handler: Configuration message
- * Pattern: "02 00 50 FF FF 80 00 26 0E 04"
+ * Handler: Configuration (CMD 0x26) — temperature scale, step, heater
+ * state and heat/cool mode bits.
  */
 static bool handle_config(
     const uint8_t *data, int len,
@@ -1971,7 +1712,7 @@ static bool handle_config(
     // Update state only (no MQTT publishing)
     if (state_lock(ctx, "config")) {
         ctx->pool_state->temp_scale_fahrenheit = (config_byte & 0x10) != 0;
-        state_unlock(ctx, true, NULL);
+        state_unlock(ctx, true);
     }
 
     // Flag anomalous config bytes for protocol research (e.g. a service-mode
@@ -1991,8 +1732,7 @@ static bool handle_config(
 }
 
 /**
- * Handler: Controller time/clock message
- * Pattern: "02 00 50 FF FF 80 00 FD 0F DC"
+ * Handler: Controller day/time (CMD 0xFD) — Touchscreen clock broadcast.
  */
 static bool handle_controller_time(
     const uint8_t *data, int len,
@@ -2020,8 +1760,9 @@ static bool handle_controller_time(
         ctx->pool_state->controller_minutes = minutes;
         ctx->pool_state->controller_hours = hours;
         ctx->pool_state->controller_day_of_week = day_of_week;
+        ctx->pool_state->controller_time_ms = now_ms();
         ctx->pool_state->controller_time_valid = true;
-        state_unlock(ctx, true, NULL);
+        state_unlock(ctx, true);
     }
 
     return true;
@@ -2086,7 +1827,7 @@ static bool handle_firmware_version(
         ctx->pool_state->seen_devices[dev_idx].fw_version_minor = minor;
     }
 
-    state_unlock(ctx, true, NULL);
+    state_unlock(ctx, true);
 
     return true;
 }
@@ -2123,52 +1864,11 @@ static bool handle_touchscreen_status(
 }
 
 /**
- * Handler: Unknown/unhandled message
- *
- * Logs everything we *can* identify about an unknown message so it can be
- * triaged from logs without a full hex re-read:
- *   - addr_info: source/destination, resolved to device names when known
- *   - CMD byte (data[7]): the protocol command byte
- *   - LEN byte (data[8]): the frame's declared length
- *   - payload bytes only (between header and frame checksum)
- *
- * The full raw frame is already emitted as "RX MSG" by decode_message()
- * before dispatch, so it's not repeated here.
+ * Handler: Touchscreen activation ack (CMD 0x05)
+ * Sent just before the mode/channel broadcasts that follow a mode or
+ * favourite activation. Log-only; the data byte is always 0x00 or 0x01.
  */
-static bool handle_unknown(
-    const uint8_t *data, int len,
-    const uint8_t *payload, int payload_len,
-    const char *addr_info,
-    message_decoder_context_t *ctx)
-{
-    // Format payload bytes as hex string (data section only)
-    char payload_hex[3 * BUS_MESSAGE_MAX_SIZE + 1];
-    int pos = 0;
-    for (int i = 0; i < payload_len && pos < (int)sizeof(payload_hex) - 3; i++) {
-        pos += snprintf(&payload_hex[pos], sizeof(payload_hex) - pos, "%02X ", payload[i]);
-    }
-    // Strip trailing space if any payload was written
-    if (pos > 0) payload_hex[pos - 1] = '\0';
-    else payload_hex[0] = '\0';
-
-    uint8_t cmd = data[7];
-    uint8_t length_byte = data[8];
-
-    char cmd_name_buf[24];
-    const char *cmd_name = get_cmd_name(cmd, cmd_name_buf, sizeof(cmd_name_buf));
-
-    ESP_LOGW(TAG, "Unhandled %s CMD=0x%02X (%s) LEN=%u payload=[%s]",
-             addr_info, cmd, cmd_name, length_byte, payload_hex);
-
-    return false;  // Not decoded
-}
-
-/**
- * Handler: Touchscreen unknown broadcast (CMD 0x05)
- * Invariant across all captures: data byte always 0x00 or 0x01.
- * Silenced here to avoid spurious "Unhandled" warnings.
- */
-static bool handle_touchscreen_unknown3(
+static bool handle_touchscreen_activation_ack(
     const uint8_t *data, int len,
     const uint8_t *payload, int payload_len,
     const char *addr_info,
@@ -2178,11 +1878,11 @@ static bool handle_touchscreen_unknown3(
     // PROTOCOL.md 0x05: byte 10 is observed only as 0x00 or 0x01. Flag anything
     // else (unconfirmed whether it is a fixed ack sentinel or a flags field).
     if (payload_len > 0 && ack > 0x01) {
-        ESP_LOGW(TAG, "%s Touchscreen unknown (CMD 0x05) - UNEXPECTED VALUE: 0x%02X (expected 0x00|0x01)",
+        ESP_LOGW(TAG, "%s Touchscreen activation ack (CMD 0x05) - UNEXPECTED VALUE: 0x%02X (expected 0x00|0x01)",
                  addr_info, ack);
         record_undocumented(data, len);
     } else {
-        ESP_LOGI(TAG, "%s Touchscreen unknown (CMD 0x05): 0x%02X", addr_info, ack);
+        ESP_LOGI(TAG, "%s Touchscreen activation ack (CMD 0x05): 0x%02X", addr_info, ack);
     }
     return true;
 }
@@ -2240,7 +1940,6 @@ static bool handle_valve_state(
 
     bool changed = false;
     bool new_valve_configured = false;
-    pool_state_t state_snapshot;
     if (state_lock(ctx, "valve state")) {
         ctx->pool_state->num_valve_slots = slot_count;
         for (int i = 0; i < slot_count; i++) {
@@ -2258,7 +1957,7 @@ static bool handle_valve_state(
                 changed = true;
             }
         }
-        state_unlock(ctx, changed, &state_snapshot);
+        state_unlock(ctx, changed);
     }
 
     // Wake the register requester to fetch the label for any newly seen valve
@@ -2268,7 +1967,7 @@ static bool handle_valve_state(
 
     if (changed && ctx->enable_mqtt) {
         for (int i = 0; i < slot_count; i++) {
-            mqtt_publish_valve(&state_snapshot, i + 1);
+            mqtt_publish_valve(ctx->pool_state, i + 1);
         }
     }
 
@@ -2294,7 +1993,7 @@ static bool handle_serial_number(
     if (state_lock(ctx, "serial number")) {
         ctx->pool_state->serial_number = serial;
         ctx->pool_state->serial_number_valid = true;
-        state_unlock(ctx, true, NULL);
+        state_unlock(ctx, true);
     }
 
     return true;
@@ -2409,7 +2108,7 @@ static bool handle_gateway_ip(
         gw->initialized = initialized;
         gw->linked = linked;
         gw->valid = true;
-        state_unlock(ctx, true, NULL);
+        state_unlock(ctx, true);
     }
 
     return true;
@@ -2444,7 +2143,7 @@ static bool handle_gateway_comms(
     if (state_lock(ctx, "gateway comms status")) {
         ctx->pool_state->gateway_comms_status = comms_status;
         ctx->pool_state->gateway_comms_status_valid = true;
-        state_unlock(ctx, true, NULL);
+        state_unlock(ctx, true);
     }
 
     return true;
@@ -2474,7 +2173,8 @@ static bool handle_gateway_firmware_version(
  * payload[0] is the item, the same value as byte 10 of the CMD 0x36 request it
  * answers: 0x01 = network config, 0x02 = comms status, 0x04 = serial number,
  * 0x05 = firmware version. An unknown item is logged and recorded, and never
- * written into state.
+ * written into state. Items can share a LENGTH (comms status and firmware
+ * version are both 0x0F), so only the item byte tells them apart.
  */
 static bool handle_gateway_info(
     const uint8_t *data, int len,
@@ -2532,48 +2232,6 @@ static bool handle_gateway_status(
 }
 
 /**
- * Handler: Register read request (CMD 0x39) — source-agnostic.
- *
- * Observed from both the Internet Gateway (`0x00F0`) and the Genus Heater
- * (`0x0070`); payload shape `{reg_id, slot_id}` is identical, only the source
- * address (and resulting checksum1 byte) differs. Dispatched in
- * dispatch_message() by CMD byte.
- */
-static bool handle_register_read_request(
-    const uint8_t *data, int len,
-    const uint8_t *payload, int payload_len,
-    const char *addr_info,
-    message_decoder_context_t *ctx)
-{
-    if (payload_len < 2) return false;
-
-    uint8_t reg_id = payload[0];
-    uint8_t slot_id = payload[1];
-
-    // Resolve a human-readable description by searching the register dispatch table
-    char desc[48];
-    bool found = false;
-    for (int i = 0; i < REGISTER_HANDLER_COUNT; i++) {
-        const register_handler_t *entry = &REGISTER_HANDLERS[i];
-        if (reg_id >= entry->reg_start && reg_id <= entry->reg_end && entry->slot == slot_id) {
-            snprintf(desc, sizeof(desc), "%s %d", entry->name, reg_id - entry->reg_start + 1);
-            found = true;
-            break;
-        }
-    }
-    // Unknown registers are not recorded here: the 0x38 reply carries the same
-    // {reg, slot} plus the value, and is recorded as unhandled itself.
-    if (!found) {
-        snprintf(desc, sizeof(desc), "0x%02X/0x%02X", reg_id, slot_id);
-    }
-
-    ESP_LOGI(TAG, "%s Register read request - %s", addr_info, desc);
-
-    // No state update needed - this is just a request message
-    return true;
-}
-
-/**
  * Handler: Channel toggle command (CMD 0x10) — source-agnostic.
  * Sent by the Internet Gateway (0x00F0) for remote toggles and broadcast by
  * the Connect 8/10 controller (0x0062) when a channel button is pressed on
@@ -2596,7 +2254,7 @@ static bool handle_channel_toggle_cmd(
         if (channel_idx < MAX_CHANNELS && ctx->pool_state->channels[channel_idx].configured) {
             strncpy(channel_name, ctx->pool_state->channels[channel_idx].name, sizeof(channel_name) - 1);
         }
-        state_unlock(ctx, false, NULL);
+        state_unlock(ctx, false);
     }
 
     if (channel_name[0] != '\0') {
@@ -2610,6 +2268,48 @@ static bool handle_channel_toggle_cmd(
     // No state update needed - this is a command message, not status
     // The controller will respond with an updated Channel Status message
     return true;
+}
+
+/**
+ * Handler: Pump toggle request (CMD 0x11) — source-agnostic.
+ * Unicast by the RolaChem (0x0090) to the Touchscreen when its Manual On /
+ * Off / Auto pump setting is changed on its own screen; the Touchscreen
+ * steps the Filter channel one state, as for a CMD 0x10 toggle. 1-byte
+ * payload, 0x01 in every capture (its meaning is unknown). Log-only — the
+ * Touchscreen's CMD 0x0B Channel Status is what updates state.
+ */
+static bool handle_pump_toggle_request(
+    const uint8_t *data, int len,
+    const uint8_t *payload, int payload_len,
+    const char *addr_info,
+    message_decoder_context_t *ctx)
+{
+    if (payload_len < 1) return false;
+
+    ESP_LOGI(TAG, "%s Pump toggle request - payload 0x%02X", addr_info, payload[0]);
+
+    if (payload[0] != 0x01 || payload_len != 1) {
+        record_undocumented(data, len);
+    }
+
+    return true;
+}
+
+/**
+ * Copy the label of the valve at 0-based `valve_idx` into `out`, or leave
+ * `out` empty when the valve isn't configured or its index is out of range.
+ */
+static void lookup_valve_name(message_decoder_context_t *ctx, uint8_t valve_idx,
+                              char *out, size_t out_size)
+{
+    out[0] = '\0';
+    if (state_lock(ctx, "valve name lookup")) {
+        if (valve_idx < MAX_VALVE_SLOTS && ctx->pool_state->valves[valve_idx].configured) {
+            strncpy(out, ctx->pool_state->valves[valve_idx].name, out_size - 1);
+            out[out_size - 1] = '\0';
+        }
+        state_unlock(ctx, false);
+    }
 }
 
 /**
@@ -2630,14 +2330,8 @@ static bool handle_valve_button(
     uint8_t valve_idx = payload[0];
     uint8_t valve_num = valve_idx + 1;  // Convert to 1-based
 
-    // Look up valve label from pool state
-    char valve_name[32] = {0};
-    if (state_lock(ctx, "valve name lookup")) {
-        if (valve_idx < MAX_VALVE_SLOTS && ctx->pool_state->valves[valve_idx].configured) {
-            strncpy(valve_name, ctx->pool_state->valves[valve_idx].name, sizeof(valve_name) - 1);
-        }
-        state_unlock(ctx, false, NULL);
-    }
+    char valve_name[32];
+    lookup_valve_name(ctx, valve_idx, valve_name, sizeof(valve_name));
 
     if (valve_name[0] != '\0') {
         ESP_LOGI(TAG, "%s Valve button - Valve %d (%s)", addr_info, valve_num, valve_name);
@@ -2654,11 +2348,50 @@ static bool handle_valve_button(
 }
 
 /**
+ * Handler: Valve control command (CMD 0x28) — source-agnostic.
+ * Broadcast by the Internet Gateway (0x00F0), and by this firmware (0xAC1D)
+ * for MQTT valve commands, to set a valve to a state directly. 2-byte
+ * payload: {0-based valve index, target state (0x00 Off, 0x01 Auto,
+ * 0x02 On)}. Log-only — the Touchscreen answers with a Valve State broadcast
+ * (CMD 0x27), which is what updates state.
+ */
+static bool handle_valve_control_cmd(
+    const uint8_t *data, int len,
+    const uint8_t *payload, int payload_len,
+    const char *addr_info,
+    message_decoder_context_t *ctx)
+{
+    if (payload_len < 2) return false;
+
+    uint8_t valve_idx = payload[0];
+    uint8_t valve_num = valve_idx + 1;  // Convert to 1-based
+    uint8_t state = payload[1];
+
+    char valve_name[32];
+    lookup_valve_name(ctx, valve_idx, valve_name, sizeof(valve_name));
+
+    if (valve_name[0] != '\0') {
+        ESP_LOGI(TAG, "%s Valve control command - Valve %d (%s) -> %s",
+                 addr_info, valve_num, valve_name, channel_state_name(state));
+    } else {
+        ESP_LOGI(TAG, "%s Valve control command - Valve %d -> %s",
+                 addr_info, valve_num, channel_state_name(state));
+    }
+
+    // Valves only use Off/Auto/On, and only Valve 1 and Valve 2 (the two
+    // 0x27 slots) have been seen.
+    if (valve_idx >= MAX_VALVE_SLOTS || state > CHANNEL_STATE_ON || payload_len != 2) {
+        record_undocumented(data, len);
+    }
+
+    return true;
+}
+
+/**
  * Handler: Temperature setpoint command — Pool/Spa target (CMD 0x19, slot 0x01/0x02) — source-agnostic.
  * Used by the Internet Gateway (0x00F0) to set the Pool or Spa setpoint; the
  * temperature is repeated at payload[1] and payload[2]. The controller
  * responds with an updated Temperature Settings (CMD 0x17).
- * Dispatched in dispatch_message() by CMD byte.
  */
 static bool handle_temp_set_cmd_pool_spa(
     const uint8_t *data, int len,
@@ -2671,7 +2404,7 @@ static bool handle_temp_set_cmd_pool_spa(
     uint8_t target = payload[0];
     uint8_t temp_c = payload[1];  // Repeated at payload[2], only need one
 
-    const char *target_name = (target == 0x01) ? "Pool" : "Spa";
+    const char *target_name = (target == TEMP_SET_SLOT_POOL) ? "Pool" : "Spa";
     ESP_LOGI(TAG, "%s Temperature set command - %s setpoint -> %d°C",
              addr_info, target_name, temp_c);
 
@@ -2690,7 +2423,7 @@ static bool handle_temp_set_cmd_pool_spa(
  *   payload[4] = Heater 1 setpoint °F
  * Byte order is reversed vs the 0x17 broadcast from 0x0070 (which is [H1, H2]).
  * The heater (0x0070) responds with an updated Genus Heater Temperature
- * Setting (CMD 0x17). Dispatched in dispatch_message() by CMD byte.
+ * Setting (CMD 0x17).
  */
 static bool handle_temp_set_cmd_heaters(
     const uint8_t *data, int len,
@@ -2837,24 +2570,23 @@ static bool handle_favourite_control_cmd(
         record_undocumented(data, len);
     }
 
-    pool_state_t state_snapshot;
     bool should_publish = false;
 
     if (state_lock(ctx, "favourite control command")) {
         ctx->pool_state->active_favourite = favourite_value;
         ctx->pool_state->active_favourite_valid = true;
         should_publish = true;
-        state_unlock(ctx, false, &state_snapshot);
+        state_unlock(ctx, false);
     }
 
     char fallback[24];
     ESP_LOGI(TAG, "%s Favourite control command - %s (0x%02X)", addr_info,
-             favourite_log_name(should_publish ? &state_snapshot : NULL, favourite_value,
+             favourite_log_name(ctx->pool_state, favourite_value,
                                 fallback, sizeof(fallback)),
              favourite_value);
 
-    if (should_publish) {
-        mqtt_publish_favourite(&state_snapshot);
+    if (should_publish && ctx->enable_mqtt) {
+        mqtt_publish_favourite(ctx->pool_state);
     }
     return true;
 }
@@ -2892,14 +2624,13 @@ static bool handle_chlor_output_level(
         record_undocumented(data, len);
     }
 
-    pool_state_t snapshot;
     if (!state_lock(ctx, "chlorine output level")) return true;
     ctx->pool_state->chlor_output_level = level;
     ctx->pool_state->chlor_output_level_valid = true;
-    state_unlock(ctx, true, &snapshot);
+    state_unlock(ctx, true);
 
     if (ctx->enable_mqtt) {
-        mqtt_publish_chlorinator(&snapshot);
+        mqtt_publish_chlorinator(ctx->pool_state);
     }
 
     return true;
@@ -2908,7 +2639,7 @@ static bool handle_chlor_output_level(
 /**
  * Handler: Chlorinator pH setpoint (CMD 0x1D, channel 0x01) — source-agnostic.
  * Same `{channel, value_lo, value_hi}` payload from both 0x0090 RolaChem and
- * 0x0084 Viron chlorinators; dispatched in dispatch_message() by CMD byte.
+ * 0x0084 Viron chlorinators.
  */
 static bool handle_chlor_ph_setpoint(
     const uint8_t *data, int len,
@@ -2919,18 +2650,17 @@ static bool handle_chlor_ph_setpoint(
     if (payload_len < 3) return false;
 
     uint16_t value = UINT16_LE(payload, 1);
-    ESP_LOGI(TAG, "%s Chlorinator pH setpoint - %.1f", addr_info, value / 10.0);
+    ESP_LOGI(TAG, "%s Chlorinator pH setpoint - %.1f", addr_info, value / (double)CHLOR_PH_SCALE);
 
     // Update state and publish
-    pool_state_t snapshot;
     if (!state_lock(ctx, "pH setpoint")) return true;
     ctx->pool_state->ph_setpoint = value;
     ctx->pool_state->ph_setpoint_valid = true;
-    if (data[1] == 0x00 && data[2] == 0x84) ctx->pool_state->viron_ph_setpoint_seen = true;
-    state_unlock(ctx, true, &snapshot);
+    if(data[1]==0 && data[2]==0x84)ctx->pool_state->viron_ph_setpoint_seen=true;
+    state_unlock(ctx, true);
 
     if (ctx->enable_mqtt) {
-        mqtt_publish_chlorinator(&snapshot);
+        mqtt_publish_chlorinator(ctx->pool_state);
     }
 
     return true;
@@ -2939,7 +2669,7 @@ static bool handle_chlor_ph_setpoint(
 /**
  * Handler: Chlorinator ORP setpoint (CMD 0x1D, channel 0x02) — source-agnostic.
  * Same `{channel, value_lo, value_hi}` payload from both 0x0090 RolaChem and
- * 0x0084 Viron chlorinators; dispatched in dispatch_message() by CMD byte.
+ * 0x0084 Viron chlorinators.
  */
 static bool handle_chlor_orp_setpoint(
     const uint8_t *data, int len,
@@ -2953,24 +2683,52 @@ static bool handle_chlor_orp_setpoint(
     ESP_LOGI(TAG, "%s Chlorinator ORP setpoint - %d mV", addr_info, value);
 
     // Update state and publish
-    pool_state_t snapshot;
     if (!state_lock(ctx, "ORP setpoint")) return true;
     ctx->pool_state->orp_setpoint = value;
     ctx->pool_state->orp_setpoint_valid = true;
-    if (data[1] == 0x00 && data[2] == 0x84) ctx->pool_state->viron_orp_setpoint_seen = true;
-    state_unlock(ctx, true, &snapshot);
+    if(data[1]==0 && data[2]==0x84)ctx->pool_state->viron_orp_setpoint_seen=true;
+    state_unlock(ctx, true);
 
     if (ctx->enable_mqtt) {
-        mqtt_publish_chlorinator(&snapshot);
+        mqtt_publish_chlorinator(ctx->pool_state);
     }
 
     return true;
 }
 
 /**
+ * Handler: Chlorinator setpoint request (CMD 0x1E) — log-only.
+ *
+ * Asks the chlorinator to change its pH or ORP setpoint; same
+ * `{slot, value_lo, value_hi}` payload as CMD 0x1D. Sent by the Touchscreen
+ * on every up/down tap, and accepted from 0xAC1D too. The chlorinator reports
+ * the new value in its next CMD 0x1D, which is what updates the state: a
+ * request is not a confirmed setpoint.
+ */
+static bool handle_chlor_setpoint_request(
+    const uint8_t *data, int len,
+    const uint8_t *payload, int payload_len,
+    const char *addr_info,
+    message_decoder_context_t *ctx)
+{
+    if (payload_len < 3) return false;
+
+    uint16_t value = UINT16_LE(payload, 1);
+    if (payload[0] == CHLOR_SLOT_PH) {
+        ESP_LOGI(TAG, "%s Chlorinator pH setpoint request - %.1f", addr_info, value / (double)CHLOR_PH_SCALE);
+        return true;
+    }
+    if (payload[0] == CHLOR_SLOT_ORP) {
+        ESP_LOGI(TAG, "%s Chlorinator ORP setpoint request - %d mV", addr_info, value);
+        return true;
+    }
+    return false;
+}
+
+/**
  * Handler: Chlorinator pH reading (CMD 0x1F, channel 0x01) — source-agnostic.
  * Same `{channel, value_lo, value_hi}` payload from both 0x0090 RolaChem and
- * 0x0084 Viron chlorinators; dispatched in dispatch_message() by CMD byte.
+ * 0x0084 Viron chlorinators.
  */
 static bool handle_chlor_ph_reading(
     const uint8_t *data, int len,
@@ -2981,18 +2739,17 @@ static bool handle_chlor_ph_reading(
     if (payload_len < 3) return false;
 
     uint16_t value = UINT16_LE(payload, 1);
-    ESP_LOGI(TAG, "%s Chlorinator pH reading - %.1f", addr_info, value / 10.0);
+    ESP_LOGI(TAG, "%s Chlorinator pH reading - %.1f", addr_info, value / (double)CHLOR_PH_SCALE);
 
     // Update state and publish
-    pool_state_t snapshot;
     if (!state_lock(ctx, "pH reading")) return true;
     ctx->pool_state->ph_reading = value;
     ctx->pool_state->ph_valid = true;
-    ctx->pool_state->ph_reading_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
-    state_unlock(ctx, true, &snapshot);
+    ctx->pool_state->ph_reading_ms = now_ms();
+    state_unlock(ctx, true);
 
     if (ctx->enable_mqtt) {
-        mqtt_publish_chlorinator(&snapshot);
+        mqtt_publish_chlorinator(ctx->pool_state);
     }
 
     return true;
@@ -3001,7 +2758,7 @@ static bool handle_chlor_ph_reading(
 /**
  * Handler: Chlorinator ORP reading (CMD 0x1F, channel 0x02) — source-agnostic.
  * Same `{channel, value_lo, value_hi}` payload from both 0x0090 RolaChem and
- * 0x0084 Viron chlorinators; dispatched in dispatch_message() by CMD byte.
+ * 0x0084 Viron chlorinators.
  */
 static bool handle_chlor_orp_reading(
     const uint8_t *data, int len,
@@ -3015,15 +2772,14 @@ static bool handle_chlor_orp_reading(
     ESP_LOGI(TAG, "%s Chlorinator ORP reading - %d mV", addr_info, value);
 
     // Update state and publish
-    pool_state_t snapshot;
     if (!state_lock(ctx, "ORP reading")) return true;
     ctx->pool_state->orp_reading = value;
     ctx->pool_state->orp_valid = true;
-    ctx->pool_state->orp_reading_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
-    state_unlock(ctx, true, &snapshot);
+    ctx->pool_state->orp_reading_ms = now_ms();
+    state_unlock(ctx, true);
 
     if (ctx->enable_mqtt) {
-        mqtt_publish_chlorinator(&snapshot);
+        mqtt_publish_chlorinator(ctx->pool_state);
     }
 
     return true;
@@ -3054,7 +2810,7 @@ static bool handle_chlor_status(
     if (state_lock(ctx, "chlorinator mode")) {
         ctx->pool_state->chlor_mode = mode;
         ctx->pool_state->chlor_mode_valid = true;
-        state_unlock(ctx, true, NULL);
+        state_unlock(ctx, true);
     }
 
     return true;
@@ -3082,6 +2838,16 @@ static bool handle_vx11s_status(
         ESP_LOGI(TAG, "%s VX 11S v3 Salt Chlorinator status: 0x%02X", addr_info, data_byte);
     }
 
+    // The chlorinator is present, so its backwash state is known (off until a
+    // CMD 0x1C says otherwise). This creates the entity before the first backwash.
+    if (!state_lock(ctx, "backwash presence")) return true;
+    bool newly_valid = !ctx->pool_state->backwash_valid;
+    ctx->pool_state->backwash_valid = true;
+    state_unlock(ctx, newly_valid);
+
+    if (newly_valid && ctx->enable_mqtt) {
+        mqtt_publish_backwash(ctx->pool_state);
+    }
     return true;
 }
 
@@ -3125,8 +2891,7 @@ static bool handle_set_channel_state(
 }
 
 /**
- * Handler: Light configuration message
- * Pattern: "02 00 50 FF FF 80 00 06 0E E4"
+ * Handler: Lighting zone configuration (CMD 0x06) — a zone's on/off state.
  */
 static bool handle_light_config(
     const uint8_t *data, int len,
@@ -3154,7 +2919,6 @@ static bool handle_light_config(
 
     ESP_LOGI(TAG, "%s Lighting zone %d - %s", addr_info, zone_idx + 1, light_on ? "On" : "Off");
 
-    pool_state_t state_snapshot;
     bool newly_configured = false;
 
     if (!state_lock(ctx, "light config")) return true;
@@ -3162,14 +2926,14 @@ static bool handle_light_config(
     ctx->pool_state->lighting[zone_idx].zone       = zone_idx + 1;
     ctx->pool_state->lighting[zone_idx].configured = true;
     ctx->pool_state->lighting[zone_idx].active     = (light_on != 0);
-    state_unlock(ctx, true, &state_snapshot);
+    state_unlock(ctx, true);
 
     if (newly_configured) {
         register_requester_notify();
     }
 
     if (ctx->enable_mqtt) {
-        mqtt_publish_light(&state_snapshot, zone_idx + 1);
+        mqtt_publish_light(ctx->pool_state, zone_idx + 1);
     }
 
     return true;
@@ -3194,7 +2958,6 @@ static void log_light_zone_color(const uint8_t *data, int len, const char *addr_
 
 /**
  * Handler: Lighting zone color broadcast (CMD 0x07) — log-only
- * Dispatched on the CMD byte alone (source-agnostic).
  *
  * Color companion to the CMD 0x06 light config broadcast; only emitted for
  * multicolor-capable zones. The color byte mirrors the zone's Light Zone
@@ -3226,7 +2989,6 @@ static bool handle_light_color(
 
 /**
  * Handler: Light resync command (CMD 0x3C) — log-only
- * Dispatched on the CMD byte alone (source-agnostic).
  *
  * Resyncs a light zone's light; observed during light configuration
  * and color operations. What the resync does at the light hardware is not
@@ -3259,7 +3021,8 @@ static bool handle_light_resync(
  *
  * Zero-payload unicast from the Touchscreen (0x0050) to All Heaters (0x007F)
  * that switches the heater to its other on/off state. The heater answers with
- * its own CMD 0x12 status, which is what updates state.
+ * its own CMD 0x12 status, which is what updates state. Only the form with no
+ * payload has been seen; a 0x1A carrying data is flagged as undocumented.
  */
 static bool handle_heater_toggle_cmd(
     const uint8_t *data, int len,
@@ -3267,14 +3030,14 @@ static bool handle_heater_toggle_cmd(
     const char *addr_info,
     message_decoder_context_t *ctx)
 {
-    ESP_LOGI(TAG, "%s Heater toggle command", addr_info);
+    if (payload_len > 0) {
+        ESP_LOGW(TAG, "%s Heater toggle command - unexpected payload (%d bytes)",
+                 addr_info, payload_len);
+        record_undocumented(data, len);
+        return true;
+    }
 
-    // No payload check here, deliberately: a 0x1A that matches the pattern is
-    // byte-for-byte identical every time. The pattern pins bytes 0-9, framing
-    // slices the frame at the LEN byte (which the pattern pins to 0x0B) and
-    // requires the last byte to be ETX, so there is no byte left to vary. Any
-    // 0x1A that differs fails the pattern and is recorded as UNHANDLED by
-    // decode_message instead.
+    ESP_LOGI(TAG, "%s Heater toggle command", addr_info);
     return true;
 }
 
@@ -3316,7 +3079,6 @@ static bool handle_heater_target_state(
 
 /**
  * Handler: Solar setpoint broadcast (CMD 0x2D) — log-only
- * Dispatched on the CMD byte alone (source-agnostic).
  *
  * Broadcast by the Touchscreen when the solar setpoint is changed; carries the
  * setpoint as a single °C byte. The same value lives in the solar setpoint
@@ -3336,30 +3098,7 @@ static bool handle_solar_setpoint_broadcast(
 }
 
 /**
- * Apply retained Solar mode (CMD 0x2C) and output (0x0062 CMD 0x12) to a channel
- * (type 0xFC). Called wherever a channel's state may be written from another
- * source (CMD 0x0B, the channel type and channel state registers), so stale
- * ordinary-channel data cannot overwrite either independently observed value.
- * Caller must hold the state mutex. Returns true if the channel changed.
- */
-static bool apply_solar_status(pool_state_t *ps, channel_state_t *ch)
-{
-    if (ch->type != CHANNEL_TYPE_SOLAR_CONTROLLER) return false;
-    bool changed = false;
-    if (ps->solar_mode_valid && ch->state != ps->solar_mode) {
-        ch->state = ps->solar_mode;
-        changed = true;
-    }
-    if (ps->solar_active_valid && ch->active != ps->solar_active) {
-        ch->active = ps->solar_active;
-        changed = true;
-    }
-    return changed;
-}
-
-/**
  * Handler: Solar status broadcast (CMD 0x2C)
- * Dispatched on the CMD byte alone (source-agnostic).
  *
  * Solar config/status block from the Touchscreen: config bitmask (season,
  * flush daily, filter pump required), selected mode, unknown configuration
@@ -3404,7 +3143,6 @@ static bool handle_solar_status_broadcast(
         record_undocumented(data, len);
     }
 
-    pool_state_t state_snapshot;
     uint8_t channels_to_publish[MAX_CHANNELS] = {0};
     int num_to_publish = 0;
 
@@ -3421,13 +3159,12 @@ static bool handle_solar_status_broadcast(
                 channels_to_publish[num_to_publish++] = (uint8_t)(i + 1);
             }
         }
-        // Only take the (large) snapshot when there is something to publish
-        state_unlock(ctx, true, num_to_publish > 0 ? &state_snapshot : NULL);
+        state_unlock(ctx, true);
     }
 
     if (num_to_publish > 0 && ctx->enable_mqtt) {
         for (int i = 0; i < num_to_publish; i++) {
-            mqtt_publish_channel(&state_snapshot, channels_to_publish[i]);
+            mqtt_publish_channel(ctx->pool_state, channels_to_publish[i]);
         }
     }
 
@@ -3490,12 +3227,9 @@ static bool handle_timer(
     // Log any extra bytes beyond the 7 known bytes (for future decoding)
     if (payload_len > 7) {
         int extra = payload_len - 7;
-        char extra_hex[64] = {0};
-        int pos = 0;
-        for (int i = 7; i < payload_len && pos < (int)sizeof(extra_hex) - 4; i++) {
-            pos += snprintf(&extra_hex[pos], sizeof(extra_hex) - pos, "%02X ", payload[i]);
-        }
-        ESP_LOGW(TAG, "%s Timer %d - %d extra unknown byte(s): %s", addr_info, timer_num, extra, extra_hex);
+        char extra_hex[HEX_BUF_SIZE];
+        ESP_LOGW(TAG, "%s Timer %d - %d extra unknown byte(s): %s", addr_info, timer_num, extra,
+                 format_hex_bytes(&payload[7], extra, extra_hex, sizeof(extra_hex)));
         record_undocumented(data, len);
     }
 
@@ -3516,7 +3250,7 @@ static bool handle_timer(
             ctx->pool_state->timers[idx].stop_minute  = stop_minute;
             ctx->pool_state->timers[idx].days         = days;
             ctx->pool_state->timers[idx].valid        = true;
-            state_unlock(ctx, true, NULL);
+            state_unlock(ctx, true);
         }
     }
 
@@ -3552,7 +3286,7 @@ static bool handle_channel_type(
             ctx->pool_state->channels[ch_num - 1].type = ch_type;
             ctx->pool_state->channels[ch_num - 1].configured = true;
             apply_solar_status(ctx->pool_state, &ctx->pool_state->channels[ch_num - 1]);
-            state_unlock(ctx, true, NULL);
+            state_unlock(ctx, true);
         }
     }
 
@@ -3593,7 +3327,7 @@ static bool handle_channel_name(
                 strncpy(ctx->pool_state->channels[ch_num - 1].name, name, sizeof(ctx->pool_state->channels[ch_num - 1].name) - 1);
                 ctx->pool_state->channels[ch_num - 1].id = ch_num;
             }
-            state_unlock(ctx, ch_num <= MAX_CHANNELS, NULL);
+            state_unlock(ctx, ch_num <= MAX_CHANNELS);
         }
     }
 
@@ -3628,7 +3362,6 @@ static bool handle_channel_state(
 
     if (ch_num > MAX_CHANNELS) return true;
 
-    pool_state_t state_snapshot;
     bool changed = false;
     if (state_lock(ctx, "channel state")) {
         channel_state_t *ch = &ctx->pool_state->channels[ch_num - 1];
@@ -3643,11 +3376,11 @@ static bool handle_channel_state(
             changed = !ch->configured || ch->state != prev_state;
             ch->configured = true;
         }
-        state_unlock(ctx, changed, &state_snapshot);
+        state_unlock(ctx, changed);
     }
 
     if (changed && ctx->enable_mqtt) {
-        mqtt_publish_channel(&state_snapshot, ch_num);
+        mqtt_publish_channel(ctx->pool_state, ch_num);
     }
 
     return true;
@@ -3701,7 +3434,7 @@ static bool handle_channel_category(
     if (state_lock(ctx, "channel category")) {
         ctx->pool_state->channels[ch_num - 1].category = category;
         ctx->pool_state->channels[ch_num - 1].configured = true;
-        state_unlock(ctx, true, NULL);
+        state_unlock(ctx, true);
     }
 
     return true;
@@ -3772,7 +3505,6 @@ static bool handle_light_zone_enabled(
 
     bool newly_configured = false;
     bool should_publish = false;
-    pool_state_t state_snapshot;
 
     if (state_lock(ctx, "light zone enabled")) {
         newly_configured = enabled && !ctx->pool_state->lighting[zone_idx].configured;
@@ -3780,7 +3512,7 @@ static bool handle_light_zone_enabled(
         ctx->pool_state->lighting[zone_idx].configured = (enabled != 0);
 
         should_publish = (enabled != 0);
-        state_unlock(ctx, true, &state_snapshot);
+        state_unlock(ctx, true);
     }
 
     if (newly_configured) {
@@ -3788,7 +3520,7 @@ static bool handle_light_zone_enabled(
     }
 
     if (should_publish && ctx->enable_mqtt) {
-        mqtt_publish_light(&state_snapshot, zone_idx + 1);
+        mqtt_publish_light(ctx->pool_state, zone_idx + 1);
     }
 
     return true;
@@ -3825,7 +3557,6 @@ static bool handle_light_zone_state(
 
     bool should_publish = false;
     uint8_t zone_num = 0;
-    pool_state_t state_snapshot;
 
     if (state_lock(ctx, "light zone state")) {
         ctx->pool_state->lighting[zone_idx].zone = zone_idx + 1;
@@ -3836,11 +3567,11 @@ static bool handle_light_zone_state(
             zone_num = ctx->pool_state->lighting[zone_idx].zone;
         }
 
-        state_unlock(ctx, true, &state_snapshot);
+        state_unlock(ctx, true);
     }
 
     if (should_publish && ctx->enable_mqtt) {
-        mqtt_publish_light(&state_snapshot, zone_num);
+        mqtt_publish_light(ctx->pool_state, zone_num);
     }
 
     return true;
@@ -3872,7 +3603,6 @@ static bool handle_light_zone_color(
 
     bool should_publish = false;
     uint8_t zone_num = 0;
-    pool_state_t state_snapshot;
 
     if (state_lock(ctx, "light zone color")) {
         ctx->pool_state->lighting[zone_idx].color = color;
@@ -3882,11 +3612,11 @@ static bool handle_light_zone_color(
             zone_num = ctx->pool_state->lighting[zone_idx].zone;
         }
 
-        state_unlock(ctx, true, &state_snapshot);
+        state_unlock(ctx, true);
     }
 
     if (should_publish && ctx->enable_mqtt) {
-        mqtt_publish_light(&state_snapshot, zone_num);
+        mqtt_publish_light(ctx->pool_state, zone_num);
     }
 
     return true;
@@ -3916,18 +3646,17 @@ static bool handle_light_zone_multicolor(
 
     ESP_LOGI(TAG, "%s Lighting zone %d multicolor - %s", addr_info, zone_idx + 1, capable ? "Yes" : "No");
 
-    pool_state_t state_snapshot;
     bool should_publish = false;
 
     if (state_lock(ctx, "light zone multicolor")) {
         ctx->pool_state->lighting[zone_idx].multicolor = (capable != 0);
         ctx->pool_state->lighting[zone_idx].multicolor_valid = true;
         should_publish = ctx->pool_state->lighting[zone_idx].configured;
-        state_unlock(ctx, true, &state_snapshot);
+        state_unlock(ctx, true);
     }
 
     if (ctx->enable_mqtt && should_publish) {
-        mqtt_publish_light(&state_snapshot, zone_idx + 1);
+        mqtt_publish_light(ctx->pool_state, zone_idx + 1);
     }
 
     return true;
@@ -3962,18 +3691,17 @@ static bool handle_light_zone_name(
         record_undocumented(data, len);
     }
 
-    pool_state_t state_snapshot;
     bool should_publish = false;
 
     if (state_lock(ctx, "light zone name")) {
         ctx->pool_state->lighting[zone_idx].name_id = name_id;
         ctx->pool_state->lighting[zone_idx].name_valid = true;
         should_publish = ctx->pool_state->lighting[zone_idx].configured;
-        state_unlock(ctx, true, &state_snapshot);
+        state_unlock(ctx, true);
     }
 
     if (ctx->enable_mqtt && should_publish) {
-        mqtt_publish_light(&state_snapshot, zone_idx + 1);
+        mqtt_publish_light(ctx->pool_state, zone_idx + 1);
     }
 
     return true;
@@ -4010,7 +3738,6 @@ static bool handle_light_zone_active(
 
     bool should_publish = false;
     uint8_t zone_num = 0;
-    pool_state_t state_snapshot;
 
     if (state_lock(ctx, "light zone active")) {
         ctx->pool_state->lighting[zone_idx].active = (active != 0);
@@ -4020,11 +3747,11 @@ static bool handle_light_zone_active(
             zone_num = ctx->pool_state->lighting[zone_idx].zone;
         }
 
-        state_unlock(ctx, true, &state_snapshot);
+        state_unlock(ctx, true);
     }
 
     if (should_publish && ctx->enable_mqtt) {
-        mqtt_publish_light(&state_snapshot, zone_num);
+        mqtt_publish_light(ctx->pool_state, zone_num);
     }
 
     return true;
@@ -4066,7 +3793,6 @@ static bool handle_valve_label(
     }
 
     // Update pool state
-    pool_state_t state_snapshot;
     if (!state_lock(ctx, "valve label")) return true;
     int slot = -1;
     for (int i = 0; i < MAX_REGISTER_LABELS; i++) {
@@ -4091,11 +3817,11 @@ static bool handle_valve_label(
             sizeof(ctx->pool_state->valves[valve_idx].name) - 1);
     ctx->pool_state->valves[valve_idx].name[sizeof(ctx->pool_state->valves[valve_idx].name) - 1] = '\0';
 
-    state_unlock(ctx, slot >= 0, &state_snapshot);
+    state_unlock(ctx, slot >= 0);
 
     // Re-publish valve discovery and state now that the name is known
     if (ctx->enable_mqtt) {
-        mqtt_publish_valve(&state_snapshot, zone_num);
+        mqtt_publish_valve(ctx->pool_state, zone_num);
     }
 
     return true;
@@ -4223,15 +3949,16 @@ static bool handle_favourite_label(
 
     ESP_LOGI(TAG, "%s Favourite %d label (0x%02X) - \"%s\"", addr_info, index + 1, reg_id, label);
 
-    pool_state_t state_snapshot;
     if (!state_lock(ctx, "favourite label")) return true;
     strncpy(ctx->pool_state->favourites[index].name, label,
             sizeof(ctx->pool_state->favourites[index].name) - 1);
     ctx->pool_state->favourites[index].name[sizeof(ctx->pool_state->favourites[index].name) - 1] = '\0';
     ctx->pool_state->favourites[index].name_valid = true;
-    state_unlock(ctx, true, &state_snapshot);
+    state_unlock(ctx, true);
 
-    mqtt_publish_favourite(&state_snapshot);
+    if (ctx->enable_mqtt) {
+        mqtt_publish_favourite(ctx->pool_state);
+    }
     return true;
 }
 
@@ -4256,23 +3983,22 @@ static bool handle_active_favourite(
         record_undocumented(data, len);
     }
 
-    pool_state_t state_snapshot;
     bool should_publish = false;
     if (state_lock(ctx, "active favourite")) {
         ctx->pool_state->active_favourite = value;
         ctx->pool_state->active_favourite_valid = true;
         should_publish = true;
-        state_unlock(ctx, true, &state_snapshot);
+        state_unlock(ctx, true);
     }
 
     char fallback[24];
     ESP_LOGI(TAG, "%s Active favourite - %s (0x%02X)", addr_info,
-             favourite_log_name(should_publish ? &state_snapshot : NULL, value,
+             favourite_log_name(ctx->pool_state, value,
                                 fallback, sizeof(fallback)),
              value);
 
-    if (should_publish) {
-        mqtt_publish_favourite(&state_snapshot);
+    if (should_publish && ctx->enable_mqtt) {
+        mqtt_publish_favourite(ctx->pool_state);
     }
     return true;
 }
@@ -4304,20 +4030,21 @@ static bool handle_favourite_enable(
         record_undocumented(data, len);
     }
 
-    pool_state_t state_snapshot;
     if (!state_lock(ctx, "favourite enable")) return true;
     ctx->pool_state->favourites[index].enabled = enabled;
     ctx->pool_state->favourites[index].enabled_valid = true;
-    state_unlock(ctx, true, &state_snapshot);
+    state_unlock(ctx, true);
 
-    mqtt_publish_favourite(&state_snapshot);
+    if (ctx->enable_mqtt) {
+        mqtt_publish_favourite(ctx->pool_state);
+    }
     return true;
 }
 
 
 /**
- * Handler: Active channels bitmask message
- * Pattern: "02 00 50 00 6F 80 00 0D 0D 5B"
+ * Handler: Active channels bitmask (CMD 0x0D) — bit n = channel n+1.
+ * Log-only; channel state comes from CMD 0x0B.
  */
 static bool handle_channels(
     const uint8_t *data, int len,
@@ -4370,8 +4097,9 @@ static bool handle_valve_sync(
 }
 
 /**
- * Handler: Channel status message (most complex handler)
- * Pattern: "02 00 50 FF FF 80 00 0B 25 00"
+ * Handler: Channel status (CMD 0x0B) — type, state and active flag for
+ * every channel. Channels past the end of a short payload are logged as
+ * Unused and left unchanged.
  */
 static bool handle_channel_status(
     const uint8_t *data, int len,
@@ -4401,7 +4129,6 @@ static bool handle_channel_status(
     int filter_state = -1;  // Filter channel's reported state, -1 if it has none
 
     // Update pool state
-    pool_state_t state_snapshot;
     if (state_lock(ctx, "channel status")) {
         ctx->pool_state->num_channels = num_channels;
 
@@ -4478,7 +4205,7 @@ static bool handle_channel_status(
             ch_num++;
         }
 
-        state_unlock(ctx, true, &state_snapshot);
+        state_unlock(ctx, true);
     }
 
     // Learn whether the Filter channel drives a multi-speed pump. Done outside
@@ -4488,13 +4215,13 @@ static bool handle_channel_status(
         filter_pump_type_learn((uint8_t)filter_state);
     }
 
-    // Publish all channels using snapshot (outside mutex)
+    // Publish all channels (outside mutex)
     if (ctx->enable_mqtt) {
         for (int i = 0; i < num_to_publish; i++) {
-            mqtt_publish_channel(&state_snapshot, channels_to_publish[i]);
+            mqtt_publish_channel(ctx->pool_state, channels_to_publish[i]);
         }
         if (publish_pump) {
-            mqtt_publish_pump(&state_snapshot);
+            mqtt_publish_pump(ctx->pool_state);
         }
     }
 
@@ -4511,8 +4238,10 @@ static bool handle_channel_status(
 
 /**
  * Handler: Pump speed telemetry (CMD 0x3B, source 0x00A0).
- * Two-byte big-endian RPM value broadcast every ~60 seconds by the
- * Viron XT Variable Speed Pump. See PROTOCOL.md command `0x3B`.
+ * Broadcast every ~60 seconds by the Viron XT Variable Speed Pump. The payload
+ * is a big-endian RPM (2 bytes, older pump firmware) or RPM then power in
+ * watts (4 bytes); any other length is left undecoded. See PROTOCOL.md
+ * command `0x3B`.
  */
 static bool handle_pump_speed(
     const uint8_t *data, int len,
@@ -4535,20 +4264,19 @@ static bool handle_pump_speed(
         ESP_LOGI(TAG, "%s Pump speed - %u RPM", addr_info, speed_rpm);
     }
 
-    pool_state_t snapshot;
     if (!state_lock(ctx, "pump speed")) return true;
     ctx->pool_state->pump_speed = speed_rpm;
     ctx->pool_state->pump_speed_valid = true;
     bool first_pump_telemetry = !ctx->pool_state->pump_telemetry_seen;
     ctx->pool_state->pump_telemetry_seen = true;
-    ctx->pool_state->pump_reading_ms = xTaskGetTickCount() * portTICK_PERIOD_MS;
+    ctx->pool_state->pump_reading_ms = now_ms();
 
     if (has_power) {
         ctx->pool_state->pump_power_watts = power_watts;
         ctx->pool_state->pump_power_watts_valid = true;
     }
 
-    state_unlock(ctx, true, &snapshot);
+    state_unlock(ctx, true);
 
     // Remember across reboots that this install has a telemetry pump, so the
     // Filter-off zeroing works before the first broadcast of the next boot.
@@ -4560,15 +4288,15 @@ static bool handle_pump_speed(
     }
 
     if (ctx->enable_mqtt) {
-        mqtt_publish_pump(&snapshot);
+        mqtt_publish_pump(ctx->pool_state);
     }
 
     return true;
 }
 
 /**
- * Handler: Pump speed command (Controller -> Pump)
- * Pattern: "02 00 50 00 A0 80 00 18 0D 97" or "02 00 84 00 A0 80 00 18 0D CB"
+ * Handler: Pump speed command (CMD 0x18) — Touchscreen (0x0050) or Viron
+ * Chlorinator (0x0084) to the pump (0x00A0).
  *
  * Master speed preset command sent from the controller to the pump.
  * Mapping: 0x00=LOW, 0x01=MED, 0x02=HIGH.
@@ -4624,8 +4352,50 @@ static bool handle_pump_buttons(
 }
 
 /**
+ * Handler: VX 11S v3 Safety Backwash broadcast (CMD 0x1C, source 0x0081).
+ * Payload 0x01 is sent once when Safety Backwash starts (just after the
+ * chlorinator's CMD 0x0F request for the Filter channel), then once a minute,
+ * alongside the CMD 0x12 status, until the run ends. Payload 0x00 has been seen
+ * when a run ended on one of those cycles. A run that ends between cycles sends
+ * nothing, so expire_backwash() turns the state off once no 0x1C has arrived
+ * for BACKWASH_TIMEOUT_MS. See PROTOCOL.md command `0x1C`.
+ */
+static bool handle_vx11s_backwash(
+    const uint8_t *data, int len,
+    const uint8_t *payload, int payload_len,
+    const char *addr_info,
+    message_decoder_context_t *ctx)
+{
+    if (payload_len < 1) return false;
+
+    uint8_t value = payload[0];
+    if (value > 0x01) {
+        // Flag anything else for verification, and leave the backwash state
+        // alone until its meaning is known.
+        ESP_LOGW(TAG, "%s Safety backwash - unexpected value 0x%02X (expected 0x00 or 0x01)",
+                 addr_info, value);
+        record_undocumented(data, len);
+        return true;
+    }
+
+    bool active = value == 0x01;
+    ESP_LOGI(TAG, "%s Safety backwash - %s (0x%02X)", addr_info,
+             active ? "active" : "ended", value);
+
+    if (!state_lock(ctx, "backwash state")) return true;
+    ctx->pool_state->backwash_active = active;
+    ctx->pool_state->backwash_valid = true;
+    ctx->pool_state->backwash_last_ms = now_ms();
+    state_unlock(ctx, true);
+
+    if (ctx->enable_mqtt) {
+        mqtt_publish_backwash(ctx->pool_state);
+    }
+    return true;
+}
+
+/**
  * Handler: Connect 8/10 Controller -> Touchscreen heartbeat (CMD 0x2B)
- * Pattern: "02 00 62 00 50 80 00 2B 0E 6D"
  *
  * Unicast from the controller (0x0062) directly to the Touchscreen (0x0050)
  * roughly every 60 s. Purpose unknown; the 2-byte payload is 02 00 in every
@@ -4657,16 +4427,216 @@ static bool handle_controller_heartbeat(
 }
 
 // ======================================================
+// Dispatch tables
+// ======================================================
+// Below every handler, so the tables need no forward declarations.
+
+/**
+ * Register message dispatch table
+ * Entries are checked in order, first match wins
+ * Only includes register ranges with confirmed behavior
+ */
+static const register_handler_t REGISTER_HANDLERS[] = {
+    // Timers (slot 0x04, registers 0x08-0x17 = timers 1-16)
+    {REG_ID_TIMER_0,                 REG_ID_TIMER_15,                0x04, handle_timer,                 "Timer"},
+
+    // Timer configured flags (slot 0x03, registers 0xE8-0xF7 = timers 1-16)
+    {REG_ID_TIMER_CONFIGURED_0,      REG_ID_TIMER_CONFIGURED_15,     0x03, handle_timer_configured,      "Timer Configured"},
+
+    // Channel configuration
+    {REG_ID_CHANNEL_TYPE_0,          REG_ID_CHANNEL_TYPE_7,          0x02, handle_channel_type,          "Channel Type"},
+    {REG_ID_CHANNEL_NAME_0,          REG_ID_CHANNEL_NAME_7,          0x02, handle_channel_name,          "Channel Name"},
+    {REG_ID_CHANNEL_STATE_0,         REG_ID_CHANNEL_STATE_7,         0x02, handle_channel_state,         "Channel State"},
+
+    // Channel -> light zone map (slot 0x0D, registers 0xAC-0xB3 = channels 1-8): 0-based zone, 0xFF = none
+    {REG_ID_CHANNEL_LIGHT_ZONE_0,    REG_ID_CHANNEL_LIGHT_ZONE_7,    0x0D, handle_channel_light_zone,    "Channel Light Zone"},
+
+    // Lighting zones (slot 0x01, 8 zones per family)
+    {REG_ID_LIGHT_ZONE_ENABLED_0,    REG_ID_LIGHT_ZONE_ENABLED_7,    0x01, handle_light_zone_enabled,    "Light Zone Enabled"},
+    {REG_ID_LIGHT_ZONE_MULTICOLOR_0, REG_ID_LIGHT_ZONE_MULTICOLOR_7, 0x01, handle_light_zone_multicolor, "Light Zone Multicolor"},
+    {REG_ID_LIGHT_ZONE_NAME_0,       REG_ID_LIGHT_ZONE_NAME_7,       0x01, handle_light_zone_name,       "Light Zone Name"},
+    {REG_ID_LIGHT_ZONE_STATE_0,      REG_ID_LIGHT_ZONE_STATE_7,      0x01, handle_light_zone_state,      "Light Zone State"},
+    {REG_ID_LIGHT_ZONE_COLOR_0,      REG_ID_LIGHT_ZONE_COLOR_7,      0x01, handle_light_zone_color,      "Light Zone Color"},
+    {REG_ID_LIGHT_ZONE_ACTIVE_0,     REG_ID_LIGHT_ZONE_ACTIVE_7,     0x01, handle_light_zone_active,     "Light Zone Active"},
+
+    // Valve labels (slot 0x02, registers 0xD0-0xD7 = valves 1-8)
+    {REG_ID_VALVE_LABEL_0,           REG_ID_VALVE_LABEL_7,           0x02, handle_valve_label,           "Valve Label"},
+
+    // Valve configured flags (slot 0x02, registers 0x26-0x2D = valves 1-8)
+    {REG_ID_VALVE_CONFIGURED_0,      REG_ID_VALVE_CONFIGURED_7,      0x02, handle_valve_configured,      "Valve Configured"},
+
+    // Valve states (slot 0x02, registers 0xE0-0xE7 = valves 1-8): 0x00 Off, 0x01 Auto, 0x02 On
+    {REG_ID_VALVE_STATE_0,           REG_ID_VALVE_STATE_7,           0x02, handle_valve_state_register,  "Valve State"},
+
+    // Active favourite (slot 0x03, register 0x20): CMD 0x2A value, 0xFF = none active
+    {REG_ID_ACTIVE_FAVOURITE,        REG_ID_ACTIVE_FAVOURITE,        0x03, handle_active_favourite,      "Active Favourite"},
+
+    // Favourite enable flags (slot 0x03, registers 0x21-0x28 = Pool,Spa,Fav1-6)
+    {REG_ID_FAVOURITE_ENABLE_0,      REG_ID_FAVOURITE_ENABLE_7,      0x03, handle_favourite_enable,      "Favourite Enable"},
+
+    // Water temperature mirror (slot 0x01, register 0x30)
+    {REG_ID_WATER_TEMP,              REG_ID_WATER_TEMP,              0x01, handle_water_temp_register,   "Water Temperature"},
+    {REG_ID_HEATER_WATER_TEMP,       REG_ID_HEATER_WATER_TEMP,       0x01, handle_heater_water_temp_register, "Heater Water Temperature"},
+
+    // Favourite labels (slot 0x03, registers 0x31-0x38 = Pool,Spa,Fav1-6)
+    {REG_ID_FAVOURITE_LABEL_0,       REG_ID_FAVOURITE_LABEL_7,       0x03, handle_favourite_label,       "Favourite Label"},
+
+    // Solar setpoint (slot 0x01, register 0x3A)
+    {REG_ID_SOLAR_SETPOINT,          REG_ID_SOLAR_SETPOINT,         0x01, handle_solar_setpoint,        "Solar Setpoint"},
+
+    // "Use separate pool and spa modes" setting (slot 0x00, register 0x64): 0x00=No, 0x01=Yes
+    {REG_ID_SEPARATE_POOL_SPA_MODES, REG_ID_SEPARATE_POOL_SPA_MODES, 0x00, handle_separate_pool_spa_modes, "Separate Pool/Spa Modes"},
+
+    // Pool/Spa mode (slot 0x00, register 0x65): same encoding as CMD 0x14
+    {REG_ID_MODE,                   REG_ID_MODE,                    0x00, handle_mode_register,         "Mode"},
+
+    // Heater 1 state (slot 0x00, register 0xE6): the on/off setting
+    {REG_ID_HEATER1_ONOFF,          REG_ID_HEATER1_ONOFF,          0x00, handle_heater1_state,         "Heater 1 State"},
+
+    // Heater 1 setpoints (slot 0x00, registers 0xE7=Pool, 0xE8=Spa)
+    {REG_ID_HEATER1_POOL_SETPOINT, REG_ID_HEATER1_SPA_SETPOINT, 0x00, handle_temp_setpoint,          "Heater 1 Setpoint"},
+
+    // Heater 2 state (slot 0x00, register 0xE9): 0x00=Off, 0x01=On
+    {REG_ID_HEATER2_ONOFF,         REG_ID_HEATER2_ONOFF,         0x00, handle_heater2_state,          "Heater 2 State"},
+
+    // Heater 1 type (slot 0x00, register 0xC8): none / Genus / Connect Inbuilt
+    {REG_ID_HEATER1_TYPE,          REG_ID_HEATER1_TYPE,          0x00, handle_heater1_type,           "Heater 1 Type"},
+
+    // Heater 2 configured flag (slot 0x00, register 0xCC): 0x01 = second heater configured
+    {REG_ID_HEATER2_CONFIGURED,    REG_ID_HEATER2_CONFIGURED,    0x00, handle_heater2_configured,     "Heater 2 Configured"},
+
+    // Heater power channels (slot 0x00, registers 0xCA = Heater 1, 0xCD = Heater 2)
+    {REG_ID_HEATER1_POWER_CHANNEL, REG_ID_HEATER1_POWER_CHANNEL, 0x00, handle_heater_power_channel,   "Heater 1 Power Channel"},
+    {REG_ID_HEATER2_POWER_CHANNEL, REG_ID_HEATER2_POWER_CHANNEL, 0x00, handle_heater_power_channel,   "Heater 2 Power Channel"},
+
+    // Heater 2 setpoints (slot 0x00, registers 0xEA=Pool, 0xEB=Spa)
+    {REG_ID_HEATER2_POOL_SETPOINT, REG_ID_HEATER2_SPA_SETPOINT, 0x00, handle_temp_setpoint,          "Heater 2 Setpoint"},
+
+    // Viron Chlorinator statistics (slot 0x0B, registers 0xE0-0xE6)
+    {REG_ID_CHLOR_CELL_RUNNING_TIME, REG_ID_CHLOR_CELL_RUNNING_TIME, 0x0B, handle_chlor_statistic,         "Cell Running Time"},
+    {REG_ID_CHLOR_LOW_SALT_RUNNING_TIME, REG_ID_CHLOR_LOW_SALT_RUNNING_TIME, 0x0B, handle_chlor_statistic, "Low Salt Cell Running Time"},
+    {REG_ID_CHLOR_LOWEST_PH,         REG_ID_CHLOR_LOWEST_PH,         0x0B, handle_chlor_statistic,         "Lowest pH Measured"},
+    {REG_ID_CHLOR_HIGHEST_PH,        REG_ID_CHLOR_HIGHEST_PH,        0x0B, handle_chlor_statistic,         "Highest pH Measured"},
+    {REG_ID_CHLOR_LOWEST_ORP,        REG_ID_CHLOR_LOWEST_ORP,        0x0B, handle_chlor_statistic,         "Lowest ORP Measured"},
+    {REG_ID_CHLOR_HIGHEST_ORP,       REG_ID_CHLOR_HIGHEST_ORP,       0x0B, handle_chlor_statistic,         "Highest ORP Measured"},
+    {REG_ID_CHLOR_PREV_DAY_CELL_LOAD, REG_ID_CHLOR_PREV_DAY_CELL_LOAD, 0x0B, handle_chlor_statistic,       "Previous Day Cell Load"},
+
+    // Viron Chlorinator unknowns (slot 0x0B, registers 0xE9/0xEA) — meaning
+    // unknown; log-only and always recorded as undocumented for research
+    {REG_ID_CHLOR_UNKNOWN_COUNTDOWN, REG_ID_CHLOR_UNKNOWN_COUNTDOWN, 0x0B, handle_chlor_unknown_countdown, "Unknown Countdown"},
+    {REG_ID_CHLOR_UNKNOWN_VALUE,     REG_ID_CHLOR_UNKNOWN_VALUE,     0x0B, handle_chlor_unknown_value,     "Unknown Value"},
+
+    {REG_ID_MULTICOLOR_LIGHT_TYPE, REG_ID_MULTICOLOR_LIGHT_TYPE, 0x01, handle_multicolor_light_type, "Multicolor Light Type"},
+
+    {REG_ID_CHANNEL_COUNT,         REG_ID_CHANNEL_COUNT,         0x01, handle_channel_count,         "Channel Count"},
+
+    // Channel categories (slot 0x01, registers 0xF5-0xFC = channels 1-8);
+    // only broadcast for channels that are in use
+    {REG_ID_CHANNEL_CATEGORY_0,    REG_ID_CHANNEL_CATEGORY_7,    0x01, handle_channel_category,      "Channel Category"},
+};
+
+#define REGISTER_HANDLER_COUNT (sizeof(REGISTER_HANDLERS) / sizeof(REGISTER_HANDLERS[0]))
+
+/**
+ * Handler: Register read request (CMD 0x39) — source-agnostic.
+ *
+ * Observed from both the Internet Gateway (`0x00F0`) and the Genus Heater
+ * (`0x0070`); payload shape `{reg_id, slot_id}` is identical, only the source
+ * address (and resulting checksum1 byte) differs.
+ */
+static bool handle_register_read_request(
+    const uint8_t *data, int len,
+    const uint8_t *payload, int payload_len,
+    const char *addr_info,
+    message_decoder_context_t *ctx)
+{
+    if (payload_len < 2) return false;
+
+    uint8_t reg_id = payload[0];
+    uint8_t slot_id = payload[1];
+
+    // Resolve a human-readable description by searching the register dispatch table
+    char desc[48];
+    bool found = false;
+    for (int i = 0; i < REGISTER_HANDLER_COUNT; i++) {
+        const register_handler_t *entry = &REGISTER_HANDLERS[i];
+        if (reg_id >= entry->reg_start && reg_id <= entry->reg_end && entry->slot == slot_id) {
+            snprintf(desc, sizeof(desc), "%s %d", entry->name, reg_id - entry->reg_start + 1);
+            found = true;
+            break;
+        }
+    }
+    // Unknown registers are not recorded here: the 0x38 reply carries the same
+    // {reg, slot} plus the value, and is recorded as unhandled itself.
+    if (!found) {
+        snprintf(desc, sizeof(desc), "0x%02X/0x%02X", reg_id, slot_id);
+    }
+
+    ESP_LOGI(TAG, "%s Register read request - %s", addr_info, desc);
+
+    // No state update needed - this is just a request message
+    return true;
+}
+
+// Defined with CMD_TABLE, just above dispatch_message(). Declared here because
+// handle_unknown() needs the names, while the table points at routers that call
+// handle_unknown().
+static const char* get_cmd_name(uint8_t cmd, char *fallback_buf, size_t buf_size);
+
+/**
+ * Handler: Unknown/unhandled message
+ *
+ * Logs everything we *can* identify about an unknown message so it can be
+ * triaged from logs without a full hex re-read:
+ *   - addr_info: source/destination, resolved to device names when known
+ *   - CMD byte (data[7]): the protocol command byte
+ *   - LEN byte (data[8]): the frame's declared length
+ *   - payload bytes only (between header and frame checksum)
+ *
+ * The full raw frame is already emitted as "RX MSG" by decode_message()
+ * before dispatch, so it's not repeated here.
+ */
+static bool handle_unknown(
+    const uint8_t *data, int len,
+    const uint8_t *payload, int payload_len,
+    const char *addr_info,
+    message_decoder_context_t *ctx)
+{
+    char payload_hex[HEX_BUF_SIZE];
+    format_hex_bytes(payload, payload_len, payload_hex, sizeof(payload_hex));
+
+    uint8_t cmd = data[7];
+    uint8_t length_byte = data[8];
+
+    char cmd_name_buf[24];
+    const char *cmd_name = get_cmd_name(cmd, cmd_name_buf, sizeof(cmd_name_buf));
+
+    ESP_LOGW(TAG, "Unhandled %s CMD=0x%02X (%s) LEN=%u payload=[%s]",
+             addr_info, cmd, cmd_name, length_byte, payload_hex);
+
+    return false;  // Not decoded
+}
+
+// ======================================================
 // Main decoder function
 // ======================================================
 
 static bool dispatch_message(const uint8_t *data, int len, const uint8_t *payload, int payload_len, const char *addr_info, message_decoder_context_t *ctx);
 
+// Log the whole frame before decoding, with any secret value masked. Kept out
+// of line so its buffer is off the stack before dispatch, where handle_unknown
+// and handle_register_data need one of their own.
+static __attribute__((noinline)) void log_rx_frame(const uint8_t *data, int len)
+{
+    char full_msg[HEX_BUF_SIZE];
+    framing_format_hex(data, len, full_msg, sizeof(full_msg));
+    ESP_LOGI(TAG, "RX MSG: %s", full_msg);
+}
+
 // This function assumes the framing layer has validated that the message buffer
 // has valid checksums, start and stop bytes etc. It does not repeat the validation.
-// Note also that this function can be called directly by the test harness and from 
-// the TX-echo path - in these cases it is incumbent on the caller to ensure that
-// messages are valid.
+// Note also that this function can be called directly by the test harness - in
+// that case it is incumbent on the caller to ensure that messages are valid.
 bool decode_message(const uint8_t *data, int len, message_decoder_context_t *ctx)
 {
     if (!ctx || !ctx->pool_state) {
@@ -4680,30 +4650,23 @@ bool decode_message(const uint8_t *data, int len, message_decoder_context_t *ctx
     }
 
     // Classify by frame type bytes (5-6) to get the right minimum length: a
-    // frame with no data is exactly the 10-byte header + end byte (11), with no
-    // data-checksum byte; a frame with data always carries that extra byte too,
-    // so its minimum is 12. See framing.c for the same classification at the
-    // reassembly layer.
+    // frame with no data is exactly the 10-byte header + end byte, with no
+    // data-checksum byte; a frame with data always carries that extra byte
+    // too. See framing.c for the same classification at the reassembly layer.
     framing_packet_type_t packet_type = framing_classify_packet(data[5], data[6]);
-    int min_len = (packet_type == FRAME_NO_DATA) ? 11 : 12;
-    if (len < min_len || data[0] != 0x02 || data[len - 1] != 0x03) {
+    int min_len = (packet_type == FRAME_NO_DATA) ? FRAMING_NO_DATA_LEN : FRAMING_MIN_DATA_LEN;
+    if (len < min_len || data[0] != FRAMING_START_BYTE || data[len - 1] != FRAMING_END_BYTE) {
         unknown_buffer_record(data, len, UNKNOWN_REASON_BAD_FRAMING);
         return false;
     }
 
-    // Log full message before decoding (with any secret value masked)
-    int full_msg_size = 3 * len + 1;
-    char *full_msg = malloc(full_msg_size);
-    if (!full_msg) return false;
-    framing_format_hex(data, len, full_msg, full_msg_size);
-    ESP_LOGI(TAG, "RX MSG: %s", full_msg);
-    free(full_msg);
+    log_rx_frame(data, len);
 
     // Extract data payload section (bytes 10 to len-3)
     // Message format: [START=0][SRC=1-2][DST=3-4][FRAME_TYPE=5-6][CMD=7][LEN=8][HDR_CHK=9][DATA=10...][DATA_CHK=len-2][END=len-1]
     // A frame with no data has no payload and no data-checksum byte.
-    const uint8_t *payload = &data[10];
-    int payload_len = (packet_type == FRAME_NO_DATA) ? 0 : len - 12;  // len - (10 header bytes + data checksum + end)
+    const uint8_t *payload = &data[FRAMING_PAYLOAD_OFFSET];
+    int payload_len = (packet_type == FRAME_NO_DATA) ? 0 : len - FRAMING_MIN_DATA_LEN;
 
     // Extract source and destination addresses
     uint8_t src_hi = data[1], src_lo = data[2];
@@ -4716,13 +4679,18 @@ bool decode_message(const uint8_t *data, int len, message_decoder_context_t *ctx
     snprintf(addr_info, sizeof(addr_info), "[%s -> %s]", src_name, dst_name);
 
     // Register source address in the seen-devices registry (skip broadcast)
-    if (!(src_hi == 0xFF && src_lo == 0xFF) && state_lock(ctx, "seen device registry")) {
+    if (frame_src(data) != ADDR_BROADCAST && state_lock(ctx, "seen device registry")) {
         find_or_insert_seen_device_locked(ctx->pool_state, src_hi, src_lo);
-        state_unlock(ctx, false, NULL);
+        state_unlock(ctx, false);
     }
 
-    if (src_hi == 0x00 && src_lo == 0x84)
-        viron_trace_bus(data[7], payload, payload_len);
+    // After an MQTT (re)connect, republish everything before this frame's own
+    // update: what was published while MQTT was down was dropped.
+    if (ctx->enable_mqtt) {
+        mqtt_publish_resync(ctx->pool_state);
+    }
+
+    if(src_hi==0 && src_lo==0x84)viron_trace_bus(data[7],payload,payload_len);
     bool decoded = dispatch_message(data, len, payload, payload_len, addr_info, ctx);
 
     // Increment global and per-device counters.
@@ -4735,22 +4703,44 @@ bool decode_message(const uint8_t *data, int len, message_decoder_context_t *ctx
         }
 
         // Per-device counters (skip broadcast)
-        if (!(src_hi == 0xFF && src_lo == 0xFF)) {
+        if (frame_src(data) != ADDR_BROADCAST) {
             int idx = find_or_insert_seen_device_locked(ctx->pool_state, src_hi, src_lo);
             if (idx >= 0) {
                 if (decoded) ctx->pool_state->seen_devices[idx].decoded_count++;
                 else         ctx->pool_state->seen_devices[idx].unknown_count++;
             }
         }
-        state_unlock(ctx, false, NULL);
+        state_unlock(ctx, false);
     }
     if (record_frame) unknown_buffer_record(data, len, UNKNOWN_REASON_UNHANDLED);
 
     // Checked on every frame, as the bus is never quiet for long.
     expire_chlor_readings(ctx);
     expire_pump_readings(ctx);
+    expire_backwash(ctx);
 
     return decoded;
+}
+
+/**
+ * Handler: Chlorinator Change Notice (CMD 0x13), a frame with no data.
+ * The VX 11S v3 broadcasts it when it starts up (seen when the Filter channel
+ * turned on and powered it), and the RolaChem heads its off-cycle setup-save
+ * burst with it. Log-only. A frame that carries data is unexpected and goes to
+ * handle_unknown(). See PROTOCOL.md command `0x13`.
+ */
+static bool handle_chlorinator_change_notice(
+    const uint8_t *data, int len,
+    const uint8_t *payload, int payload_len,
+    const char *addr_info,
+    message_decoder_context_t *ctx)
+{
+    if (payload_len != 0) {
+        return handle_unknown(data, len, payload, payload_len, addr_info, ctx);
+    }
+
+    ESP_LOGI(TAG, "%s Chlorinator change notice", addr_info);
+    return true;
 }
 
 /**
@@ -4766,29 +4756,233 @@ static bool handle_device_status(
     const char *addr_info,
     message_decoder_context_t *ctx)
 {
-    uint16_t src = ((uint16_t)data[1] << 8) | data[2];
+    uint16_t src = frame_src(data);
 
     switch (src) {
-        case 0x0050:  // Touchscreen
+        case ADDR_TOUCHSCREEN:
             return handle_touchscreen_status(data, len, payload, payload_len, addr_info, ctx);
-        case 0x0062:  // Connect 8/10 Controller
+        case ADDR_CONNECT_8_10:
             return handle_heater(data, len, payload, payload_len, addr_info, ctx);
-        case 0x0070:  // Genus Heater
+        case ADDR_GENUS_HEATER:
             return handle_genus_heater_status(data, len, payload, payload_len, addr_info, ctx);
-        case 0x0071:  // Viron Gas Heater
-        case 0x0072:  // HiNRG Gas Heater
-        case 0x0074:  // ICI Gas Heater
+        case ADDR_VIRON_HEATER:
+        case ADDR_HINRG_GAS_HEATER:
+        case ADDR_ICI_GAS_HEATER:
             return handle_gas_heater_status(data, len, payload, payload_len, addr_info, ctx);
-        case 0x0081:  // VX 11S v3 Salt Chlorinator
+        case ADDR_VX11S_V3_CHLORINATOR:
             return handle_vx11s_status(data, len, payload, payload_len, addr_info, ctx);
-        case 0x0084:  // Viron Chlorinator
-        case 0x0090:  // RolaChem
+        case ADDR_VIRON_CHLORINATOR:
+        case ADDR_ROLACHEM:
             return handle_chlor_status(data, len, payload, payload_len, addr_info, ctx);
-        case 0x00F0:  // Internet Gateway
+        case ADDR_INTERNET_GATEWAY:
             return handle_gateway_status(data, len, payload, payload_len, addr_info, ctx);
         default:
             return handle_unknown(data, len, payload, payload_len, addr_info, ctx);
     }
+}
+
+/**
+ * Router: Temperature setpoint command (CMD 0x19) — routed by the slot byte
+ * (payload[0]): Pool/Spa setpoint (3-byte payload, Gateway-sourced) or the
+ * heater pair setpoint (5-byte payload in °C and °F, Touchscreen to 0x007F).
+ */
+static bool handle_temp_set_cmd(
+    const uint8_t *data, int len,
+    const uint8_t *payload, int payload_len,
+    const char *addr_info,
+    message_decoder_context_t *ctx)
+{
+    if (payload_len >= 1) {
+        switch (payload[0]) {
+            case TEMP_SET_SLOT_POOL:
+            case TEMP_SET_SLOT_SPA:
+                return handle_temp_set_cmd_pool_spa(data, len, payload, payload_len, addr_info, ctx);
+            case TEMP_SET_SLOT_HEATERS:
+                return handle_temp_set_cmd_heaters(data, len, payload, payload_len, addr_info, ctx);
+        }
+    }
+    return handle_unknown(data, len, payload, payload_len, addr_info, ctx);
+}
+
+/**
+ * Router: Chlorinator setpoint (CMD 0x1D) — routed by the slot byte
+ * (payload[0]). Same `{slot, value_lo, value_hi}` payload from the RolaChem
+ * (0x0090) and Viron (0x0084); the VX 11S v3 (0x0081) sends the output level.
+ */
+static bool handle_chlor_setpoint(
+    const uint8_t *data, int len,
+    const uint8_t *payload, int payload_len,
+    const char *addr_info,
+    message_decoder_context_t *ctx)
+{
+    if (payload_len >= 1) {
+        switch (payload[0]) {
+            case CHLOR_SLOT_OUTPUT_LEVEL:
+                return handle_chlor_output_level(data, len, payload, payload_len, addr_info, ctx);
+            case CHLOR_SLOT_PH:
+                return handle_chlor_ph_setpoint(data, len, payload, payload_len, addr_info, ctx);
+            case CHLOR_SLOT_ORP:
+                return handle_chlor_orp_setpoint(data, len, payload, payload_len, addr_info, ctx);
+        }
+    }
+    return handle_unknown(data, len, payload, payload_len, addr_info, ctx);
+}
+
+/**
+ * Router: Chlorinator reading (CMD 0x1F) — routed by the slot byte
+ * (payload[0]): pH or ORP.
+ */
+static bool handle_chlor_reading(
+    const uint8_t *data, int len,
+    const uint8_t *payload, int payload_len,
+    const char *addr_info,
+    message_decoder_context_t *ctx)
+{
+    if (payload_len >= 1) {
+        switch (payload[0]) {
+            case CHLOR_SLOT_PH:
+                return handle_chlor_ph_reading(data, len, payload, payload_len, addr_info, ctx);
+            case CHLOR_SLOT_ORP:
+                return handle_chlor_orp_reading(data, len, payload, payload_len, addr_info, ctx);
+        }
+    }
+    return handle_unknown(data, len, payload, payload_len, addr_info, ctx);
+}
+
+/**
+ * Router: Register data (CMD 0x38) — source-agnostic. Routed by
+ * (reg_id, slot) through REGISTER_HANDLERS. The Touchscreen (0x0050) is the
+ * canonical responder to 0x39 reads, but the same payload shape is used
+ * wherever 0x38 originates.
+ */
+static bool handle_register_data(
+    const uint8_t *data, int len,
+    const uint8_t *payload, int payload_len,
+    const char *addr_info,
+    message_decoder_context_t *ctx)
+{
+    // Extract register ID and slot
+    if (payload_len < 2) {
+        ESP_LOGW(TAG, "%s Register message - Payload too short", addr_info);
+        return false;
+    }
+
+    uint8_t reg_id = payload[0];
+    uint8_t slot = payload[1];
+
+    // Find matching handler in dispatch table
+    for (int i = 0; i < REGISTER_HANDLER_COUNT; i++) {
+        const register_handler_t *entry = &REGISTER_HANDLERS[i];
+
+        if (reg_id >= entry->reg_start && reg_id <= entry->reg_end && entry->slot == slot) {
+            return entry->handler(data, len, payload, payload_len, addr_info, ctx);
+        }
+    }
+
+    // No handler for this (reg_id, slot): log the whole payload for research
+    char payload_hex[HEX_BUF_SIZE];
+    ESP_LOGW(TAG, "%s Unhandled register - Reg=0x%02X, Slot=0x%02X, Payload[%d]: %s",
+             addr_info, reg_id, slot, payload_len,
+             format_hex_bytes(payload, payload_len, payload_hex, sizeof(payload_hex)));
+    return false;
+}
+
+/**
+ * Router: Temperature settings (CMD 0x17)
+ *
+ * The Touchscreen broadcasts the controller's Heater 1 setpoints (°C and °F);
+ * a heater device broadcasts its own setpoints (°C only), which name no heater
+ * slot. The two mean different things, so the handler is chosen by source
+ * address rather than by payload length. Any heater in the heater address
+ * range is routed to the heater handler; other sources fall through to
+ * handle_unknown.
+ */
+static bool handle_temp_settings(
+    const uint8_t *data, int len,
+    const uint8_t *payload, int payload_len,
+    const char *addr_info,
+    message_decoder_context_t *ctx)
+{
+    uint16_t src = frame_src(data);
+
+    if (src == ADDR_TOUCHSCREEN) {
+        return handle_temp_setting(data, len, payload, payload_len, addr_info, ctx);
+    }
+    if (src >= ADDR_HEATER_FIRST && src <= ADDR_HEATER_LAST) {
+        return handle_heater_temp_setting(data, len, payload, payload_len, addr_info, ctx);
+    }
+    return handle_unknown(data, len, payload, payload_len, addr_info, ctx);
+}
+
+/**
+ * Command dispatch table, indexed by the command byte. Every command is routed
+ * on its command byte alone; the handler validates the payload, and a router
+ * picks a handler by source address (0x12, 0x17), slot byte (0x19, 0x1D,
+ * 0x1F) or register (0x38) where the layout depends on it. Labels are generic,
+ * since many commands are source-dependent; see PROTOCOL.md.
+ *
+ * To decode a new command, write its handler and add one row here. A
+ * duplicate row is a build error (-Werror=override-init, set for this file in
+ * main/CMakeLists.txt).
+ */
+static const cmd_entry_t CMD_TABLE[256] = {
+    [0x05] = {"Touchscreen Activation Ack",      handle_touchscreen_activation_ack},
+    [0x06] = {"Lighting Zone Config",            handle_light_config},
+    [0x07] = {"Lighting Zone Color",             handle_light_color},
+    [0x0A] = {"Firmware Version",                handle_firmware_version},
+    [0x0B] = {"Channel Status",                  handle_channel_status},
+    [0x0D] = {"Active Channels Bitmask",         handle_channels},
+    [0x0F] = {"Set Channel State",               handle_set_channel_state},
+    [0x10] = {"Channel Toggle Cmd",              handle_channel_toggle_cmd},
+    [0x11] = {"Pump Toggle Request",             handle_pump_toggle_request},
+    [0x12] = {"Device Status",                   handle_device_status},
+    [0x13] = {"Chlorinator Change Notice",       handle_chlorinator_change_notice},
+    [0x14] = {"Mode",                            handle_mode},
+    [0x15] = {"Mode Toggle Cmd",                 handle_mode_toggle_cmd},
+    [0x16] = {"Temperature Reading",             handle_temp_reading},
+    [0x17] = {"Temperature Setting",             handle_temp_settings},
+    [0x18] = {"Pump Speed Command",              handle_pump_speed_cmd},
+    [0x19] = {"Temp Set Cmd",                    handle_temp_set_cmd},
+    [0x1A] = {"Heater Toggle Cmd",               handle_heater_toggle_cmd},
+    [0x1B] = {"Pump Button Activity",            handle_pump_buttons},
+    [0x1C] = {"Chlorinator Safety Backwash",     handle_vx11s_backwash},
+    [0x1D] = {"Chlorinator Setpoint",            handle_chlor_setpoint},
+    [0x1E] = {"Chlorinator Setpoint Req",        handle_chlor_setpoint_request},
+    [0x1F] = {"Chlorinator Reading",             handle_chlor_reading},
+    [0x25] = {"Valve Sync",                      handle_valve_sync},
+    [0x26] = {"Configuration",                   handle_config},
+    [0x27] = {"Valve State",                     handle_valve_state},
+    [0x28] = {"Valve Control Cmd",               handle_valve_control_cmd},
+    [0x29] = {"Valve Button",                    handle_valve_button},
+    [0x2A] = {"Favourite Cmd",                   handle_favourite_control_cmd},
+    [0x2B] = {"Controller Heartbeat",            handle_controller_heartbeat},
+    [0x2C] = {"Solar Status",                    handle_solar_status_broadcast},
+    [0x2D] = {"Solar Setpoint",                  handle_solar_setpoint_broadcast},
+    [0x31] = {"Temperature Reading (unclamped)", handle_temp_reading},
+    [0x36] = {"Gateway Info Request",            handle_gateway_info_request},
+    [0x37] = {"Gateway Info",                    handle_gateway_info},
+    [0x38] = {"Register Response",               handle_register_data},
+    [0x39] = {"Register Request",                handle_register_read_request},
+    [0x3A] = {"Register Write / Control",        handle_register_write_request},
+    [0x3B] = {"Pump Speed Telemetry",            handle_pump_speed},
+    [0x3C] = {"Light Resync Cmd",                handle_light_resync},
+    [0x41] = {"Heater Target State",             handle_heater_target_state},
+    [0xFD] = {"Controller Day/Time",             handle_controller_time},
+};
+
+/**
+ * Get a generic name for a CMD byte.
+ *
+ * Returns the CMD_TABLE label when there is one. Otherwise formats
+ * "Unknown CMD 0xXX" into the caller-supplied buffer and returns a pointer to
+ * it. The buffer must be at least 20 bytes.
+ */
+static const char* get_cmd_name(uint8_t cmd, char *fallback_buf, size_t buf_size) {
+    if (CMD_TABLE[cmd].name) {
+        return CMD_TABLE[cmd].name;
+    }
+    snprintf(fallback_buf, buf_size, "Unknown CMD 0x%02X", cmd);
+    return fallback_buf;
 }
 
 static bool dispatch_message(
@@ -4797,298 +4991,9 @@ static bool dispatch_message(
     const char *addr_info,
     message_decoder_context_t *ctx)
 {
-    uint8_t cmd = data[7];
-
-    // Firmware version (CMD 0x0A) — universal across sources; payload layout
-    // is identical regardless of which device is broadcasting, so dispatched
-    // by command byte rather than per-source pattern. See PROTOCOL.md
-    // command `0x0A` section and the Known Command Bytes "Firmware version" row.
-    if (cmd == 0x0A) {
-        return handle_firmware_version(data, len, payload, payload_len, addr_info, ctx);
+    message_handler_fn handler = CMD_TABLE[data[7]].handler;
+    if (handler) {
+        return handler(data, len, payload, payload_len, addr_info, ctx);
     }
-
-    // Device status (CMD 0x12) — sent by each device alongside its 0x0A;
-    // payload layout differs per source, so routed by source address. See
-    // PROTOCOL.md command `0x12`.
-    if (cmd == 0x12) {
-        return handle_device_status(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Channel toggle command (CMD 0x10) — source-agnostic. Sent by the
-    // Internet Gateway (0x00F0) for remote toggles and broadcast by the
-    // Connect 8/10 controller (0x0062) when a channel button is pressed on
-    // the controller itself; same 1-byte channel-index payload from either
-    // source.
-    if (cmd == 0x10) {
-        return handle_channel_toggle_cmd(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Set channel state (CMD 0x0F) — source-agnostic. The Touchscreen does
-    // not validate the source address at all; 0x0084 (Viron) and 0x0081
-    // (VX 11S v3) are confirmed chlorinator sources on the bus, the Connect
-    // 8/10 (0x0062) sends it for its Cleaning button, and this firmware
-    // originates it as its own 0xAC1D.
-    if (cmd == 0x0F) {
-        return handle_set_channel_state(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Mode toggle command (CMD 0x15) — source-agnostic. Both forms toggle the
-    // mode: the frame with no data, and the 1-byte form, whatever the byte
-    // holds.
-    if (cmd == 0x15) {
-        return handle_mode_toggle_cmd(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Valve button (CMD 0x29) — source-agnostic; only the Connect 8/10
-    // (0x0062) observed sending it so far
-    if (cmd == 0x29) {
-        return handle_valve_button(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Internet Gateway info request (CMD 0x36) — source-agnostic; only the
-    // Touchscreen (0x0050) observed sending it, to the Gateway (0x00F0)
-    if (cmd == 0x36) {
-        return handle_gateway_info_request(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Internet Gateway info (CMD 0x37) — source-agnostic; only the Gateway
-    // (0x00F0) observed sending it. Routed by item ID, not LENGTH.
-    if (cmd == 0x37) {
-        return handle_gateway_info(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Valve state broadcast (CMD 0x27) — source-agnostic; only the
-    // Touchscreen (0x0050) observed sending it so far. One layout whose
-    // length follows the slot count in payload[0].
-    if (cmd == 0x27) {
-        return handle_valve_state(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Valve Sync (CMD 0x25) — source-agnostic; only the Touchscreen (0x0050)
-    // observed sending it, to Internal Channels (0x006F)
-    if (cmd == 0x25) {
-        return handle_valve_sync(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Water temperature reading — CMD 0x16 (canonical) and CMD 0x31
-    // (unclamped, not published) share the same {temp1, temp2} layout and are
-    // routed through the same handler. See PROTOCOL.md commands `0x16` and `0x31`.
-    if (cmd == 0x16 || cmd == 0x31) {
-        return handle_temp_reading(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Pump speed command (CMD 0x18) — master speed preset command from
-    // controller (Touchscreen 0x0050 or Viron Chlorinator 0x0084).
-    if (cmd == 0x18) {
-        return handle_pump_speed_cmd(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Temperature setpoint command (CMD 0x19) — source-agnostic. Routed by
-    // the slot byte (payload[0]): 0x01/0x02 = Pool/Spa setpoint (3-byte
-    // payload, Gateway-sourced); 0x03 = heater pair setpoint (5-byte payload
-    // in °C + °F, Touchscreen-sourced to 0x007F).
-    if (cmd == 0x19 && payload_len >= 1) {
-        if (payload[0] == 0x01 || payload[0] == 0x02) {
-            return handle_temp_set_cmd_pool_spa(data, len, payload, payload_len, addr_info, ctx);
-        }
-        if (payload[0] == 0x03) {
-            return handle_temp_set_cmd_heaters(data, len, payload, payload_len, addr_info, ctx);
-        }
-    }
-
-    // Chlorinator setpoint (CMD 0x1D) and reading (CMD 0x1F) — same
-    // `{channel, value_lo, value_hi}` payload from both 0x0090 RolaChem and
-    // 0x0084 Viron, only the source address (and resulting checksum1 byte)
-    // differs. Dispatched by CMD byte and routed by the channel byte
-    // (payload[0]): 0x01=pH, 0x02=ORP.
-    if (cmd == 0x1D && payload_len >= 1) {
-        if (payload[0] == 0x00) {
-            return handle_chlor_output_level(data, len, payload, payload_len, addr_info, ctx);
-        }
-        if (payload[0] == 0x01) {
-            return handle_chlor_ph_setpoint(data, len, payload, payload_len, addr_info, ctx);
-        }
-        if (payload[0] == 0x02) {
-            return handle_chlor_orp_setpoint(data, len, payload, payload_len, addr_info, ctx);
-        }
-    }
-    // A requested setpoint is not a confirmed setpoint (including our TX echo).
-    if (cmd == 0x1E && payload_len == 3 &&
-        (payload[0] == 0x01 || payload[0] == 0x02)) {
-        ESP_LOGI(TAG, "%s Chlorinator setpoint request: channel=%u value=%u",
-                 addr_info, payload[0], UINT16_LE(payload, 1));
-        return true;
-    }
-    if (cmd == 0x1F && payload_len >= 1) {
-        if (payload[0] == 0x01) {
-            return handle_chlor_ph_reading(data, len, payload, payload_len, addr_info, ctx);
-        }
-        if (payload[0] == 0x02) {
-            return handle_chlor_orp_reading(data, len, payload, payload_len, addr_info, ctx);
-        }
-    }
-
-    // Favourite control command (CMD 0x2A) — source-agnostic. Sent to the
-    // Touchscreen by the Gateway (0x00F0) for remote activations and by the
-    // Connect 8/10 controller (0x0062) for activations made at the controller
-    // itself; same 1-byte favourite-value payload from either source.
-    if (cmd == 0x2A) {
-        return handle_favourite_control_cmd(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Register read request (CMD 0x39) — source-agnostic. Observed from the
-    // Internet Gateway (0x00F0) and the Genus Heater (0x0070); same
-    // `{reg_id, slot_id}` payload from either source.
-    if (cmd == 0x39) {
-        return handle_register_read_request(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Register data (CMD 0x38) — source-agnostic. Routed by (reg_id, slot)
-    // via REGISTER_HANDLERS. The Touchscreen (0x0050) is the canonical
-    // responder to gateway 0x39 reads, but the same payload shape is used
-    // wherever 0x38 originates.
-    if (cmd == 0x38) {
-        // Extract register ID and slot
-        if (payload_len < 2) {
-            ESP_LOGW(TAG, "%s Register message - Payload too short", addr_info);
-            return false;
-        }
-
-        uint8_t reg_id = payload[0];
-        uint8_t slot = payload[1];
-
-        // ESP_LOGI(TAG, "%s Register message received - Reg=0x%02X, Slot=0x%02X, searching handlers...",
-        //          addr_info, reg_id, slot);
-
-        // Find matching handler in dispatch table
-        for (int i = 0; i < REGISTER_HANDLER_COUNT; i++) {
-            const register_handler_t *entry = &REGISTER_HANDLERS[i];
-
-            if (reg_id >= entry->reg_start && reg_id <= entry->reg_end && entry->slot == slot) {
-                // ESP_LOGI(TAG, "  -> Matched handler: %s", entry->name);
-                return entry->handler(data, len, payload, payload_len, addr_info, ctx);
-            }
-        }
-
-        // If we are here it means we have an unhandled register message - log details for debugging
-        
-        // Format all payload bytes as hex for debugging (e.g., "7F 02 00 81")
-        int payload_hex_size = payload_len * 3 + 1;
-        char *payload_hex = malloc(payload_hex_size);
-        if (!payload_hex) return false;
-        int pos = 0;
-        for (int i = 0; i < payload_len; i++) {
-            pos += snprintf(&payload_hex[pos], payload_hex_size - pos, "%02X ", payload[i]);
-        }
-        // Remove trailing space
-        if (pos > 0 && payload_hex[pos - 1] == ' ') {
-            payload_hex[pos - 1] = '\0';
-        }
-
-        ESP_LOGW(TAG, "%s Unhandled register - Reg=0x%02X, Slot=0x%02X, Payload[%d]: %s",
-                 addr_info, reg_id, slot, payload_len, payload_hex);
-        free(payload_hex);
-        return false;
-    }
-
-    // Register write command (CMD 0x3A) — source-agnostic. Sent by the
-    // Internet Gateway (0x00F0) for remote control and by the Viron
-    // Chlorinator (0x0084), whose own app issues the same writes; same
-    // {reg_id, slot, value} payload from either source.
-    if (cmd == 0x3A) {
-        return handle_register_write_request(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Lighting zone color broadcast (CMD 0x07) — dispatched on the CMD byte
-    // alone; only the Touchscreen (0x0050) observed sending it so far
-    if (cmd == 0x07) {
-        return handle_light_color(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Light resync command (CMD 0x3C) — dispatched on the CMD byte alone;
-    // only the Touchscreen (0x0050) observed sending it so far
-    if (cmd == 0x3C) {
-        return handle_light_resync(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Solar setpoint broadcast (CMD 0x2D) — dispatched on the CMD byte alone;
-    // only the Touchscreen (0x0050) observed sending it so far
-    if (cmd == 0x2D) {
-        return handle_solar_setpoint_broadcast(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Solar status broadcast (CMD 0x2C) — dispatched on the CMD byte alone;
-    // only the Touchscreen (0x0050) observed sending it so far
-    if (cmd == 0x2C) {
-        return handle_solar_status_broadcast(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Configuration messages
-    if (match_pattern(data, len, MSG_TYPE_LIGHT_CONFIG)) {
-        return handle_light_config(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    if (match_pattern(data, len, MSG_TYPE_CONFIG)) {
-        return handle_config(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Operational messages
-    if (match_pattern(data, len, MSG_TYPE_MODE)) {
-        return handle_mode(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    if (match_pattern(data, len, MSG_TYPE_CHANNELS)) {
-        return handle_channels(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    if (match_pattern(data, len, MSG_TYPE_CHANNEL_STATUS)) {
-        return handle_channel_status(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Temperature messages
-    if (match_pattern(data, len, MSG_TYPE_TEMP_SETTING)) {
-        return handle_temp_setting(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    if (match_pattern(data, len, MSG_TYPE_CONTROLLER_UNKNOWN2B)) {
-        return handle_controller_heartbeat(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Heater temperature setting messages
-    if (match_pattern(data, len, MSG_TYPE_GENUS_HEATER_TEMP_SETTING) ||
-        match_pattern(data, len, MSG_TYPE_VIRON_HEATER_TEMP_SETTING) ||
-        match_pattern(data, len, MSG_TYPE_HINRG_HEATER_TEMP_SETTING) || 
-        match_pattern(data, len, MSG_TYPE_ICI_HEATER_TEMP_SETTING)) {
-        return handle_heater_temp_setting(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Controller info messages
-    if (match_pattern(data, len, MSG_TYPE_CONTROLLER_TIME)) {
-        return handle_controller_time(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    if (match_pattern(data, len, MSG_TYPE_HEATER_TOGGLE_CMD)) {
-        return handle_heater_toggle_cmd(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    if (match_pattern(data, len, MSG_TYPE_HEATER_TARGET_STATE)) {
-        return handle_heater_target_state(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    if (match_pattern(data, len, MSG_TYPE_TOUCHSCREEN_UNKNOWN3)) {
-        return handle_touchscreen_unknown3(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // Viron Pump Telemetry (0x00A0) messages
-    if (match_pattern(data, len, MSG_TYPE_PUMP_SPEED) ||
-        match_pattern(data, len, MSG_TYPE_PUMP_SPEED_V2)) {
-        return handle_pump_speed(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    if (match_pattern(data, len, MSG_TYPE_PUMP_BUTTONS)) {
-        return handle_pump_buttons(data, len, payload, payload_len, addr_info, ctx);
-    }
-
-    // No handler matched - log as unknown
     return handle_unknown(data, len, payload, payload_len, addr_info, ctx);
 }

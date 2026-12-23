@@ -14,11 +14,12 @@
 #include <mqtt_client.h>
 
 // Local headers
+#include "device_diagnostics.h"
 #include "device_serial.h"
 #include "mqtt_discovery.h"
 #include "mqtt_publish.h"
 #include "mqtt_commands.h"
-#include "ble_manager.h"
+#include "mqtt_topic.h"
 #include "firmware_update.h"
 #include "led_helper.h"
 
@@ -35,25 +36,12 @@ static const char *TAG = "MQTT_CLIENT";
 static esp_mqtt_client_handle_t s_mqtt_client = NULL;
 static atomic_bool s_mqtt_connected = false;
 static atomic_bool s_mqtt_started = false;
+static atomic_uint s_mqtt_connect_count = 0;
 static char s_device_id[32] = {0};
 
 // Forward declarations
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data);
 static void publish_availability(bool online);
-static bool route_ble_setpoint(esp_mqtt_event_handle_t event){
-    char id[32],topic[96];mqtt_get_device_id(id,sizeof(id));
-    for(int i=0;i<2;i++){
-        bool ph=i==0;
-        int n=snprintf(topic,sizeof(topic),"pool/%s/ble/viron/%s_target/set",id,ph?"ph":"orp");
-        if(n>0&&n<(int)sizeof(topic)&&event->topic_len==n&&event->topic&&memcmp(topic,event->topic,n)==0){
-            if(event->current_data_offset!=0||event->total_data_len!=event->data_len||
-               !ble_manager_setpoint_command(ph,event->data,event->data_len))
-                ESP_LOGW(TAG,"BLE setpoint rejected (busy, stale, invalid or service mode)");
-            return true;
-        }
-    }
-    return false;
-}
 
 // ======================================================
 // Device ID Generation
@@ -185,81 +173,12 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
     case MQTT_EVENT_CONNECTED:
         ESP_LOGI(TAG, "MQTT connected");
         s_mqtt_connected = true;
+        // After s_mqtt_connected, so the bus task's resync (prompted by the
+        // new count) finds the client ready to publish
+        s_mqtt_connect_count++;
         led_set_mqtt_connected();
 
-        // Subscribe to command topics
-        char device_id[32];
-        mqtt_get_device_id(device_id, sizeof(device_id));
-
-        char topic[128];
-        // Subscribe to channel commands (channels 1-MAX_CHANNELS): toggle,
-        // power config, and direct mode set
-        for (int i = 1; i <= MAX_CHANNELS; i++) {
-            snprintf(topic, sizeof(topic), "pool/%s/channel/%d/set", device_id, i);
-            esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
-            snprintf(topic, sizeof(topic), "pool/%s/channel/%d/power/set", device_id, i);
-            esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
-            snprintf(topic, sizeof(topic), "pool/%s/channel/%d/mode/set", device_id, i);
-            esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
-        }
-
-        // Subscribe to light commands (zones 1-MAX_LIGHT_ZONES): state, color and resync
-        for (int i = 1; i <= MAX_LIGHT_ZONES; i++) {
-            snprintf(topic, sizeof(topic), "pool/%s/light/%d/set", device_id, i);
-            esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
-            snprintf(topic, sizeof(topic), "pool/%s/light/%d/color/set", device_id, i);
-            esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
-            snprintf(topic, sizeof(topic), "pool/%s/light/%d/resync", device_id, i);
-            esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
-        }
-
-        // Subscribe to heater commands: on/off and pool/spa setpoints per heater
-        for (int i = 0; i < MAX_HEATERS; i++) {
-            snprintf(topic, sizeof(topic), "pool/%s/heater/%d/set", device_id, i);
-            esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
-            snprintf(topic, sizeof(topic), "pool/%s/heater/%d/pool_setpoint/set", device_id, i);
-            esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
-            snprintf(topic, sizeof(topic), "pool/%s/heater/%d/spa_setpoint/set", device_id, i);
-            esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
-        }
-
-        snprintf(topic, sizeof(topic), "pool/%s/chlorinator/ph_setpoint/set", device_id);
-        esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
-        snprintf(topic, sizeof(topic), "pool/%s/chlorinator/orp_setpoint/set", device_id);
-        esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
-        // BLE setpoint control retired; bus setpoint subscriptions remain.
-
-        // Subscribe to the system baseline power config
-        snprintf(topic, sizeof(topic), "pool/%s/system/power/set", device_id);
-        esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
-
-        // Subscribe to mode command
-        snprintf(topic, sizeof(topic), "pool/%s/mode/set", device_id);
-        esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
-
-        // Subscribe to favourite command
-        snprintf(topic, sizeof(topic), "pool/%s/favourite/set", device_id);
-        esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
-
-        // Subscribe to valve commands (valves 1-MAX_VALVE_SLOTS)
-        for (int i = 1; i <= MAX_VALVE_SLOTS; i++) {
-            snprintf(topic, sizeof(topic), "pool/%s/valve/%d/set", device_id, i);
-            esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
-        }
-
-        // Subscribe to the firmware-update install and check commands
-        snprintf(topic, sizeof(topic), "pool/%s/update/install", device_id);
-        esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
-        snprintf(topic, sizeof(topic), "pool/%s/update/check", device_id);
-        esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
-
-        // Subscribe to the reboot and HA-entity-reset commands
-        snprintf(topic, sizeof(topic), "pool/%s/reboot", device_id);
-        esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
-        snprintf(topic, sizeof(topic), "pool/%s/ha_reset", device_id);
-        esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
-
-        ESP_LOGI(TAG, "Subscribed to command topics");
+        mqtt_commands_subscribe();
 
         // Publish Home Assistant discovery messages
         mqtt_publish_discovery();
@@ -275,6 +194,10 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
         // Publish current firmware-update state so the HA update entity
         // reflects any check that ran before MQTT connected.
         firmware_update_publish_mqtt_state();
+
+        // Publish the device diagnostics now, rather than at their next
+        // periodic run, now that their discovery is out.
+        device_diagnostics_wake();
 
         break;
 
@@ -309,31 +232,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
             break;
         }
 
-        if(route_ble_setpoint(event))break;
-
-        // The firmware-update commands are device management, not pool bus
-        // commands, so route them here rather than through mqtt_commands.c.
-        if (event->topic_len >= 15 &&
-            memcmp(event->topic + event->topic_len - 15, "/update/install", 15) == 0) {
-            ESP_LOGI(TAG, "Firmware install requested via MQTT");
-            firmware_update_start_install(NULL);  // HA update entity installs latest
-        } else if (event->topic_len >= 13 &&
-                   memcmp(event->topic + event->topic_len - 13, "/update/check", 13) == 0) {
-            ESP_LOGI(TAG, "Firmware update check requested via MQTT");
-            firmware_update_request_check();  // wakes the check task; runs async
-        } else if (event->topic_len >= 7 &&
-                   memcmp(event->topic + event->topic_len - 7, "/reboot", 7) == 0) {
-            ESP_LOGI(TAG, "Reboot requested via MQTT");
-            vTaskDelay(pdMS_TO_TICKS(TASK_DELAY_MS));  // let the log flush
-            esp_restart();
-        } else if (event->topic_len >= 9 &&
-                   memcmp(event->topic + event->topic_len - 9, "/ha_reset", 9) == 0) {
-            ESP_LOGW(TAG, "Home Assistant entity reset requested via MQTT");
-            mqtt_discovery_reset_start();
-        } else {
-            // Handle pool control command
-            mqtt_handle_command(event->topic, event->topic_len, event->data, event->data_len);
-        }
+        mqtt_handle_command(event->topic, event->topic_len, event->data, event->data_len);
         break;
 
     case MQTT_EVENT_ERROR:
@@ -376,8 +275,8 @@ esp_err_t mqtt_client_init(void)
     snprintf(broker_uri, sizeof(broker_uri), "mqtt://%s:%d", config.broker, config.port);
 
     // Build LWT topic — static for the same reason
-    static char lwt_topic[128];
-    snprintf(lwt_topic, sizeof(lwt_topic), "pool/%s/availability", device_id);
+    static char lwt_topic[MQTT_TOPIC_MAX];
+    mqtt_topic(lwt_topic, sizeof(lwt_topic), "availability");
 
     // Copy credentials into static buffers — config is stack-allocated and must not be
     // pointed to directly, as the MQTT client holds these pointers beyond this function.
@@ -476,17 +375,19 @@ bool mqtt_client_is_connected(void)
     return s_mqtt_connected;
 }
 
+unsigned mqtt_client_connect_count(void)
+{
+    return s_mqtt_connect_count;
+}
+
 // ======================================================
 // Publishing Functions
 // ======================================================
 
 static void publish_availability(bool online)
 {
-    char device_id[32];
-    mqtt_get_device_id(device_id, sizeof(device_id));
-
-    char topic[128];
-    snprintf(topic, sizeof(topic), "pool/%s/availability", device_id);
+    char topic[MQTT_TOPIC_MAX];
+    mqtt_topic(topic, sizeof(topic), "availability");
 
     const char *payload = online ? "online" : "offline";
     mqtt_publish(topic, payload, 1, true);

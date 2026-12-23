@@ -1,7 +1,7 @@
 #ifndef CONFIG_H
 #define CONFIG_H
 
-#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#include <sys/param.h>  // MIN()
 
 // ======================================================
 // Network Configuration
@@ -11,32 +11,26 @@
 #define MDNS_HOSTNAME                  "poolcontrol"           // Hostname prefix; full hostname is poolcontrol-AABBCC.local
 #define MDNS_INSTANCE_NAME             "Pool Control"          // Friendly name for HTTP service (suffix AABBCC appended at runtime)
 #define MDNS_INSTANCE_DEBUG_NAME       "Pool Control Debug"    // Friendly name for TCP bridge service (suffix AABBCC appended at runtime)
+#define MDNS_BRIDGE_SERVICE            "_pool-bridge"          // TCP bridge service type, advertised only while the bridge is enabled
+#define MDNS_BRIDGE_PROTO              "_tcp"
 
 // Device Identity (used in MQTT discovery)
-#define DEVICE_NAME                    "Pool Controller"
+#define DEVICE_NAME                    "Pool Controller"       // Followed by the MAC suffix
 #define DEVICE_MODEL                   "ESP32-C6 Bridge"
+#define DEVICE_HW_VERSION              "ESP32-C6"
 #define DEVICE_MANUFACTURER            "Mark Lynch"
 
 // HTTP Server
 #define HTTP_SERVER_PORT               80
-// Observed touchscreen pH limits 4.0–10.0; deliberately narrower remote
-// limits to reduce accidental acid overdosing. ORP follows touchscreen limits.
-#define CHLOR_PH_REMOTE_MIN_TENTHS 72
-#define CHLOR_PH_REMOTE_MAX_TENTHS 78
-#define CHLOR_ORP_MIN_MV 200
-#define CHLOR_ORP_MAX_MV 800
-#define CHLOR_ORP_STEP_MV 5
-// Timed acid inhibition only; no indefinite inhibition or automatic renewal.
-#define VIRON_ACID_INHIBIT_MAX_MINUTES 1440
-
-#define HTTP_MAX_URI_HANDLERS          32      // Includes experimental BLE endpoints; spare for growth
+#define HTTP_MAX_URI_HANDLERS 36
 #define HTTP_RECV_TIMEOUT_SEC          10      // Timeout for receiving requests
 #define HTTP_SEND_TIMEOUT_SEC          10      // Timeout for sending responses
-#define WEB_ORIGIN_HEADER_MAX          96
 #define HTTP_STACK_SIZE                8192    // Stack size for HTTP server task
+#define WEB_ORIGIN_HEADER_MAX          96      // Buffer for the Origin/Host headers checked on POSTs and /ws/log (web_origin.c)
 
 // TCP Bridge
 #define TCP_BRIDGE_PORT                7373
+#define TCP_BRIDGE_DEFAULT_ON          0       // Unauthenticated log stream + bus writes: off until enabled on the Device page
 
 // MQTT
 #define MQTT_DEFAULT_PORT              1883    // Default MQTT broker port
@@ -88,6 +82,8 @@
 #define WIFI_SCAN_MAX_RESULTS          20      // Maximum number of scan results to return
 #define WIFI_SCAN_POLL_MS              1000    // Web UI interval between /scan polls while a scan runs
 #define WEB_DASHBOARD_REFRESH_MS       15000   // Web UI dashboard re-fetches /status this often while the tab is visible
+#define WEB_DASHBOARD_STALE_S          60      // Dashboard flags the bus data as stale once nothing has been decoded for this long (the Touchscreen's clock alone arrives every minute)
+#define WEB_CLOCK_DRIFT_WARN_MIN       5       // Dashboard warns when the Touchscreen's clock is this many minutes or more away from network time
 #define WIFI_SCAN_MAX_AGE_MS           30000   // A scan started longer ago than this is stale (or stuck) and is redone
 #define WIFI_RSSI_WEAK_DBM             -75     // Web UI flags WiFi RSSI below this as weak (dashboard, WiFi and Device pages, Debug log download): dropouts become likely
 
@@ -97,6 +93,22 @@
 
 #define TEMP_SETPOINT_MIN_C            10      // Minimum allowable setpoint temperature (°C)
 #define TEMP_SETPOINT_MAX_C            42      // Maximum allowable setpoint temperature (°C)
+
+// Chlorinator setpoints accepted from Home Assistant (sent as CMD 0x1E).
+// Deliberately narrower than the Touchscreen (pH 4.0-10.0, ORP 200-900 mV),
+// so a mistyped or automated value can't set an extreme target remotely; the
+// full range stays available at the Touchscreen. See PROTOCOL.md CMD 0x1E.
+#define CHLOR_PH_REMOTE_MIN_TENTHS 72
+#define CHLOR_PH_REMOTE_MAX_TENTHS 78
+#define CHLOR_ORP_MIN_MV 200
+#define CHLOR_ORP_MAX_MV 800
+#define CHLOR_ORP_STEP_MV 5
+#define VIRON_ACID_INHIBIT_MAX_MINUTES 1440
+#define CHLOR_PH_SETPOINT_MIN          7.0     // Minimum allowable pH setpoint
+#define CHLOR_PH_SETPOINT_MAX          8.0     // Maximum allowable pH setpoint
+#define CHLOR_ORP_SETPOINT_MIN_MV      300     // Minimum allowable ORP setpoint (mV)
+#define CHLOR_ORP_SETPOINT_MAX_MV      800     // Maximum allowable ORP setpoint (mV)
+#define CHLOR_ORP_SETPOINT_STEP_MV     5       // ORP step the Touchscreen uses (mV); HA values are rounded to it
 
 #define MAX_CHANNELS                   8       // Maximum number of controllable channels
 #define MAX_HEATERS                    2       // Maximum number of heaters
@@ -147,9 +159,12 @@
 #define TCP_UART_BUFFER_SIZE           64     // UART read buffer for TCP bridge - large enough for typical bus messages
 #define TCP_BUFFER_SIZE                256     // TCP socket buffer size
 #define TCP_LINE_BUFFER_SIZE           512     // Line buffering for TCP bridge
-// USB crash log (56dd7ee): stack protection fault in tcp_bridge during startup.
-// Allow headroom for bus decoding, MQTT publishing and nested log formatting.
-#define TCP_TASK_STACK_SIZE            12288   // TCP bridge task stack size (bytes)
+// Bus reader/decoder task stack. Decoding a frame can publish to MQTT, including
+// a Home Assistant discovery config and its log line, all on this stack: a
+// chlorinator setpoint peaks at about 5.6 KB (-fstack-usage on the C6). The
+// handlers publish straight from the live state rather than a pool_state_t
+// copy (~2.5 KB each), so keep it that way or re-measure.
+#define TCP_TASK_STACK_SIZE 12288
 #define TCP_TASK_PRIORITY              5       // TCP bridge task priority
 
 // ======================================================
@@ -161,7 +176,6 @@
 #define WEB_LOG_TX_PREFIX              "TX "   // Page -> device frame: "TX <hex>" sends <hex> to the bus
 #define WEB_LOG_RX_MAX                 (3 + 3 * BUS_MESSAGE_MAX_SIZE)  // Largest frame accepted from the page: prefix + a full frame as spaced hex
 #define WEB_LOG_TX_QUEUE_LEN           2       // Bus sends queued from the page while one is in progress
-#define WEB_LOG_HOST_MAX               96      // Buffer for the Origin/Host headers checked on connect
 #define WEB_LOG_MAX_CLIENTS            2       // Concurrent viewers; a new one evicts the oldest
 #define WEB_LOG_FLUSH_MS               100     // Sender batches lines for this long between frames
 #define WEB_LOG_TASK_STACK             4096    // Sender task stack: bus_send_message's parse + hex-log buffers, plus the logging path
@@ -178,6 +192,26 @@
 #define TCP_KEEPALIVE_COUNT            3       // Failed probes before dropping the connection
 
 // ======================================================
+// Background Tasks
+// ======================================================
+
+// Stack sizes and priorities of the tasks that have no section of their own
+// above. A stack must hold the logging path too (vprintf plus the TCP
+// log-forward hook's 256-byte buffer) wherever the task logs.
+#define CHANNEL_ENERGY_TASK_STACK        4096  // Reads only the per-channel and pump watts under the lock, then prints and publishes a number
+#define CHANNEL_ENERGY_TASK_PRIORITY     1     // Lowest: it integrates over the time that actually elapsed, so being delayed costs nothing
+#define DIAGNOSTICS_TASK_STACK           4096  // The logging path plus cJSON and an MQTT publish (heap log + HA diagnostic sensors)
+#define DIAGNOSTICS_TASK_PRIORITY        1     // Never time-critical
+#define REGISTER_REQUESTER_TASK_STACK    4096
+#define REGISTER_REQUESTER_TASK_PRIORITY 2
+#define VERSION_BROADCAST_TASK_STACK     3072  // bus_send_bytes' hex log buffer plus the logging path
+#define VERSION_BROADCAST_TASK_PRIORITY  2
+#define LED_FLASH_TASK_STACK             2048
+#define LED_FLASH_TASK_PRIORITY          2
+#define HA_RESET_TASK_STACK              4096
+#define HA_RESET_TASK_PRIORITY           5
+
+// ======================================================
 // Buffer Sizes
 // ======================================================
 
@@ -187,7 +221,6 @@
 // HTTP Response Buffers
 #define HTTP_PROVISION_BUFFER_SIZE     512     // Buffer for provisioning requests (SSID 32 + password 63 + JSON overhead)
 #define HTTP_MQTT_CONFIG_BUFFER_SIZE   512     // Buffer for MQTT config requests
-#define HTTP_WIFI_SCAN_BUFFER_SIZE     4096    // Buffer for WiFi scan results JSON
 #define HTTP_OTA_BUFFER_SIZE           4096    // Buffer for OTA firmware chunks
 
 // ======================================================
@@ -197,7 +230,6 @@
 // General Timeouts
 #define MUTEX_TIMEOUT_MS               100     // Timeout for acquiring mutexes
 #define TASK_DELAY_MS                  1000    // Standard task delay
-#define LOOPBACK_DETECTION_MS          500     // Window to detect echo of own TX messages on the bus
 
 // OTA Update
 #define OTA_REBOOT_DELAY_MS            2000    // Delay before reboot after OTA
@@ -231,6 +263,8 @@
                                                 // needed for both the Location header (RX)
                                                 // and the redirected request line (TX)
 #define FW_UPDATE_TASK_STACK           8192     // Stack for the check/install task (TLS is heavy)
+#define FW_UPDATE_CHECK_TASK_PRIORITY  3
+#define FW_UPDATE_INSTALL_TASK_PRIORITY 4
 
 // Number of most-recent releases to track (latest + 4 prior), so the web UI
 // can offer installing/rolling back to a specific version.

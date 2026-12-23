@@ -56,6 +56,7 @@ void mqtt_publish_temperature_reading(const pool_state_t *state, int dev_idx, ui
 }
 void mqtt_publish_heater(const pool_state_t *state, int index) {}
 void mqtt_publish_gas_heater(const pool_state_t *state, int index) {}
+void mqtt_publish_heater_heating(const pool_state_t *state, int index) {}
 static int heater_config_publishes = 0;
 static int last_heater_config_index = -1;
 void mqtt_publish_heater_config(const pool_state_t *state, int index)
@@ -66,10 +67,13 @@ void mqtt_publish_heater_config(const pool_state_t *state, int index)
 void mqtt_publish_chlorinator(const pool_state_t *state) {}
 void mqtt_publish_pump(const pool_state_t *state) {}
 void mqtt_publish_service_mode(const pool_state_t *state) {}
+static int backwash_publishes = 0;
+void mqtt_publish_backwash(const pool_state_t *state) { backwash_publishes++; }
 void mqtt_publish_light(const pool_state_t *state, uint8_t zone) {}
 void mqtt_publish_channel(const pool_state_t *state, uint8_t channel) {}
 void mqtt_publish_valve(const pool_state_t *state, uint8_t valve_num) {}
 void mqtt_publish_favourite(const pool_state_t *state) {}
+void mqtt_publish_resync(const pool_state_t *state) {}
 
 // Mock register requester
 void register_requester_notify(void) {}
@@ -127,59 +131,6 @@ static bool decode_test_frame(uint8_t source, uint8_t command,
             tests_failed++; \
         } \
     } while(0)
-
-/**
- * Test: Checksum verification with valid message
- */
-void test_checksum_valid(void)
-{
-    // Simple mode message with valid checksum
-    // Checksum is the sum of data bytes (byte 10 only in this case)
-    uint8_t msg[] = {
-        0x02,               // Start
-        0x00, 0x50,         // Source: Controller
-        0xFF, 0xFF,         // Dest: Broadcast
-        0x80, 0x00,         // Control
-        0x14, 0x0D, 0xF1,   // Command (Mode message)
-        0x01,               // Byte 10: Data (Mode = Pool)
-        0x01,               // Byte 11: Checksum (sum of byte 10 = 0x01)
-        0x03                // Byte 12: End
-    };
-
-    bool result = verify_message_checksum(msg, sizeof(msg));
-    TEST_ASSERT(result, "Valid checksum should pass verification");
-}
-
-/**
- * Test: Checksum verification with invalid message
- */
-void test_checksum_invalid(void)
-{
-    uint8_t msg[] = {
-        0x02,               // Start
-        0x00, 0x50,         // Source: Controller
-        0xFF, 0xFF,         // Dest: Broadcast
-        0x80, 0x00,         // Control
-        0x14, 0x0D, 0xF1,   // Command
-        0x01,               // Data
-        0x00,               // Wrong checksum (should be 0xF2)
-        0x03                // End
-    };
-
-    bool result = verify_message_checksum(msg, sizeof(msg));
-    TEST_ASSERT(!result, "Invalid checksum should fail verification");
-}
-
-/**
- * Test: Checksum with message too short
- */
-void test_checksum_too_short(void)
-{
-    uint8_t msg[] = {0x02, 0x00, 0x03};  // Too short
-
-    bool result = verify_message_checksum(msg, sizeof(msg));
-    TEST_ASSERT(!result, "Message too short should fail verification");
-}
 
 /**
  * Test: Mode message decoding (Spa mode)
@@ -721,8 +672,10 @@ void test_decode_heater_on(void)
     bool decoded = decode_message(msg, sizeof(msg), &test_ctx);
 
     TEST_ASSERT(decoded, "Heater message should be decoded");
-    TEST_ASSERT(test_pool_state.heaters[0].on, "Heater should be ON");
-    TEST_ASSERT(test_pool_state.heaters[0].valid, "Heater valid flag should be set");
+    TEST_ASSERT(test_pool_state.heaters[0].heating, "Heater output should be energised");
+    TEST_ASSERT(test_pool_state.heaters[0].heating_valid, "Heater heating flag should be set");
+    TEST_ASSERT(!test_pool_state.heaters[0].valid,
+                "The controller's heater bit is not the on/off setting");
 }
 
 /**
@@ -811,8 +764,37 @@ void test_decode_heater_off(void)
     bool decoded = decode_message(msg, sizeof(msg), &test_ctx);
 
     TEST_ASSERT(decoded, "Heater OFF message should be decoded");
-    TEST_ASSERT(!test_pool_state.heaters[0].on, "Heater should be OFF");
-    TEST_ASSERT(test_pool_state.heaters[0].valid, "Heater valid flag should be set");
+    TEST_ASSERT(!test_pool_state.heaters[0].heating, "Heater output should be off");
+    TEST_ASSERT(test_pool_state.heaters[0].heating_valid, "Heater heating flag should be set");
+}
+
+/**
+ * Test: Heater 1's on/off setting comes from register 0xE6, and the Connect
+ * 8/10's heater bit dropping at the setpoint leaves it On.
+ * From a capture: 0xE6 On, then 02 00 62 ... 12 0F 03 00 00 08 08 03 when the
+ * water reached the 37°C spa setpoint.
+ */
+void test_heater1_setting_survives_setpoint_reached(void)
+{
+    init_test_context();
+    set_heater_config(HEATER1_TYPE_CONNECT_INBUILT, false);
+
+    uint8_t state_on[] = {0xE6, 0x00, 0x01};
+    decode_test_frame(0x50, 0x38, state_on, sizeof(state_on));
+    TEST_ASSERT(test_pool_state.heaters[0].valid && test_pool_state.heaters[0].on,
+                "Register 0xE6 On should set Heater 1 On");
+
+    uint8_t heating[] = {0x00, 0x01, 0x08};
+    decode_test_frame(0x62, 0x12, heating, sizeof(heating));
+    uint8_t at_setpoint[] = {0x00, 0x00, 0x08};
+    decode_test_frame(0x62, 0x12, at_setpoint, sizeof(at_setpoint));
+    TEST_ASSERT(test_pool_state.heaters[0].on, "Heater 1 should stay On at the setpoint");
+    TEST_ASSERT(test_pool_state.heaters[0].heating_valid && !test_pool_state.heaters[0].heating,
+                "Heater 1 output should be off at the setpoint");
+
+    uint8_t state_off[] = {0xE6, 0x00, 0x00};
+    decode_test_frame(0x50, 0x38, state_off, sizeof(state_off));
+    TEST_ASSERT(!test_pool_state.heaters[0].on, "Register 0xE6 Off should set Heater 1 Off");
 }
 
 /**
@@ -836,7 +818,7 @@ void test_decode_heater_bit_ignored_until_type_known(void)
     bool decoded = decode_message(msg, sizeof(msg), &test_ctx);
 
     TEST_ASSERT(decoded, "Controller status should be decoded");
-    TEST_ASSERT(!test_pool_state.heaters[0].valid, "Heater 1 should stay unset before 0xC8 arrives");
+    TEST_ASSERT(!test_pool_state.heaters[0].heating_valid, "Heater 1 should stay unset before 0xC8 arrives");
     TEST_ASSERT(test_pool_state.service_mode_valid && test_pool_state.service_mode,
                 "Service mode should still be set");
 }
@@ -875,6 +857,8 @@ void test_decode_heater_bit_ignored_for_genus(void)
 
     TEST_ASSERT(test_pool_state.heaters[0].valid && test_pool_state.heaters[0].on,
                 "Heater 1 should stay ON from the Genus heater's own status");
+    TEST_ASSERT(!test_pool_state.heaters[0].heating_valid,
+                "The controller's heater bit should not describe a Genus heater");
 }
 
 /**
@@ -1869,6 +1853,66 @@ void test_chlor_readings_expire(void)
 }
 
 /**
+ * Test: the VX 11S v3 Safety Backwash state. The chlorinator's CMD 0x12 status
+ * makes it known (off); CMD 0x1C turns it on; it stays on while a 0x1C keeps
+ * arriving within 150 s, and turns off at a 0x1C 00 or 150 s after the last one.
+ * Real messages: chlorinator.txt
+ */
+void test_vx11s_backwash_state(void)
+{
+    init_test_context();
+    test_ctx.enable_mqtt = true;
+    backwash_publishes = 0;
+
+    uint8_t status[]   = {0x02, 0x00, 0x81, 0xFF, 0xFF, 0x80, 0x00, 0x12, 0x0D, 0x20, 0x00, 0x00, 0x03};
+    uint8_t backwash[] = {0x02, 0x00, 0x81, 0xFF, 0xFF, 0x80, 0x00, 0x1C, 0x0D, 0x2A, 0x01, 0x01, 0x03};
+    uint8_t ended[]    = {0x02, 0x00, 0x81, 0xFF, 0xFF, 0x80, 0x00, 0x1C, 0x0D, 0x2A, 0x00, 0x00, 0x03};
+    uint8_t unknown[]  = {0x02, 0x00, 0x81, 0xFF, 0xFF, 0x80, 0x00, 0x1C, 0x0D, 0x2A, 0x02, 0x02, 0x03};
+
+    TEST_ASSERT(!test_pool_state.backwash_valid, "Backwash state should start unknown");
+
+    decode_message(status, sizeof(status), &test_ctx);
+    TEST_ASSERT(test_pool_state.backwash_valid && !test_pool_state.backwash_active,
+                "Chlorinator status should make the backwash state known and off");
+    TEST_ASSERT(backwash_publishes == 1, "Becoming known should publish once");
+    decode_message(status, sizeof(status), &test_ctx);
+    TEST_ASSERT(backwash_publishes == 1, "A repeat status should not publish again");
+
+    decode_message(unknown, sizeof(unknown), &test_ctx);
+    TEST_ASSERT(!test_pool_state.backwash_active, "An unexpected 0x1C value should not start a backwash");
+
+    decode_message(backwash, sizeof(backwash), &test_ctx);
+    TEST_ASSERT(test_pool_state.backwash_active, "CMD 0x1C 01 should turn the backwash on");
+
+    // A 0x1C missed: the next arrives ~120 s later, inside the timeout.
+    mock_tick += 120 * 1000;
+    decode_message(status, sizeof(status), &test_ctx);
+    TEST_ASSERT(test_pool_state.backwash_active, "Backwash should stay on 120 s after a 0x1C");
+    decode_message(backwash, sizeof(backwash), &test_ctx);
+
+    mock_tick += 150 * 1000 - 1;
+    decode_message(status, sizeof(status), &test_ctx);
+    TEST_ASSERT(test_pool_state.backwash_active, "Backwash should stay on just under 150 s after the last 0x1C");
+
+    int publishes = backwash_publishes;
+    mock_tick += 1;
+    decode_message(status, sizeof(status), &test_ctx);
+    TEST_ASSERT(!test_pool_state.backwash_active && test_pool_state.backwash_valid,
+                "Backwash should turn off 150 s after the last 0x1C, and stay known");
+    TEST_ASSERT(backwash_publishes == publishes + 1, "Expiring a backwash should publish");
+
+    decode_message(backwash, sizeof(backwash), &test_ctx);
+    decode_message(unknown, sizeof(unknown), &test_ctx);
+    TEST_ASSERT(test_pool_state.backwash_active, "An unexpected 0x1C value should not end a backwash");
+    publishes = backwash_publishes;
+    decode_message(ended, sizeof(ended), &test_ctx);
+    TEST_ASSERT(!test_pool_state.backwash_active && test_pool_state.backwash_valid,
+                "CMD 0x1C 00 should turn the backwash off at once");
+    TEST_ASSERT(backwash_publishes == publishes + 1, "Ending a backwash should publish");
+    test_ctx.enable_mqtt = false;
+}
+
+/**
  * Test: Chlorinator pump mode unicast
  * Real message: 02 00 84 00 50 80 00 0F 0E 73 01 03 04 03 (Low)
  * Pump mode = payload[1] = 0x03
@@ -2443,7 +2487,7 @@ static void test_solar_mode_and_output_are_independent(void)
                 "Controller Solar bit is documented");
     TEST_ASSERT(test_pool_state.channels[1].state == 0 && test_pool_state.channels[1].active,
                 "Mode Off does not overwrite a still-active physical output report");
-    TEST_ASSERT(!test_pool_state.heaters[0].valid,
+    TEST_ASSERT(!test_pool_state.heaters[0].heating_valid,
                 "Solar sample does not bypass heater configuration guards");
     uint8_t mask[] = {0x80};
     decode_test_frame(0x50, 0x0D, mask, sizeof(mask));
@@ -2469,7 +2513,7 @@ static void test_solar_mode_and_output_are_independent(void)
     set_heater_config(HEATER1_TYPE_CONNECT_INBUILT, false);
     status[1] = 7;
     decode_test_frame(0x62, 0x12, status, sizeof(status));
-    TEST_ASSERT(test_pool_state.heaters[0].on && test_pool_state.service_mode && test_pool_state.solar_active,
+    TEST_ASSERT(test_pool_state.heaters[0].heating && test_pool_state.service_mode && test_pool_state.solar_active,
                 "Combined heater/service/Solar bits remain independent");
     before = unknown_buffer_record_count;
     status[1] = 8;
@@ -2528,14 +2572,8 @@ int main(void)
     printf("  Message Decoder Unit Tests\n");
     printf("======================================\n\n");
 
-    // Checksum tests
-    printf("--- Checksum Tests ---\n");
-    test_checksum_valid();
-    test_checksum_invalid();
-    test_checksum_too_short();
-
     // Message decoding tests
-    printf("\n--- Message Decoding Tests ---\n");
+    printf("--- Message Decoding Tests ---\n");
     test_decode_mode_spa();
     test_decode_mode_pool();
     test_decode_temperature_setting();
@@ -2556,6 +2594,7 @@ int main(void)
     test_temperature_samples_are_independent();
     test_decode_heater_on();
     test_decode_heater_off();
+    test_heater1_setting_survives_setpoint_reached();
     test_decode_heater_bit_ignored_until_type_known();
     test_decode_heater_bit_ignored_for_genus();
 
@@ -2593,6 +2632,7 @@ int main(void)
     test_decode_chlor_set_pump_mode();
     test_decode_chlor_set_pump_mode_bad_byte0();
     test_decode_chlor_set_pump_mode_bad_mode();
+    test_vx11s_backwash_state();
 
     // Pump tests
     printf("\n--- Pump Tests ---\n");

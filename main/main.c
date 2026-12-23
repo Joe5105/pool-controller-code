@@ -4,14 +4,16 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
-#include "driver/gpio.h"
+
 #include "nvs_flash.h"
 #include "esp_log.h"
-
 #include "esp_system.h"
 #include "esp_ota_ops.h"
 #include "esp_netif_sntp.h"
 
+#include "driver/gpio.h"
+#include "ble_manager.h"
+#include "viron_ble.h"
 #include "config.h"
 #include "bus.h"
 #include "led_helper.h"
@@ -28,9 +30,7 @@
 #include "pump_telemetry.h"
 #include "channel_energy.h"
 #include "unknown_buffer.h"
-#include "heap_monitor.h"
-#include "ble_manager.h"
-#include "viron_ble.h"
+#include "device_diagnostics.h"
 #include "firmware_update.h"
 #include "usage_report.h"
 
@@ -62,42 +62,22 @@ static message_decoder_context_t s_decoder_context = {
 // TCP bridge callback wrappers
 // ======================================================
 
-static bool decode_wrapper(const uint8_t *data, int len)
+static void decode_wrapper(const uint8_t *data, int len)
 {
-    return decode_message(data, len, &s_decoder_context);
+    decode_message(data, len, &s_decoder_context);
 }
 
-static void resync_wrapper(tcp_bridge_resync_type_t type, const uint8_t *data, int len)
+static void resync_wrapper(framing_result_t result, const uint8_t *data, int len)
 {
     if (xSemaphoreTake(s_pool_state_mutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) != pdTRUE) {
         return;
     }
     s_pool_state.resyncs_total++;
-    switch (type) {
-        case TCP_BRIDGE_RESYNC_NO_START:            s_pool_state.resyncs_no_start++;            break;
-        case TCP_BRIDGE_RESYNC_BAD_HEADER_CHECKSUM: s_pool_state.resyncs_bad_header_checksum++; break;
-        case TCP_BRIDGE_RESYNC_BAD_FRAME_TYPE:      s_pool_state.resyncs_bad_frame_type++;      break;
-        case TCP_BRIDGE_RESYNC_BAD_LENGTH:          s_pool_state.resyncs_bad_length++;          break;
-        case TCP_BRIDGE_RESYNC_BAD_END:             s_pool_state.resyncs_bad_end++;             break;
-        case TCP_BRIDGE_RESYNC_BAD_DATA_CHECKSUM:   s_pool_state.resyncs_bad_data_checksum++;   break;
-        case TCP_BRIDGE_RESYNC_BUFFER_OVERFLOW:     s_pool_state.resyncs_buffer_overflow++;     break;
-        default:                                    s_pool_state.resyncs_unexpected++;          break;
-    }
+    s_pool_state.resyncs[result]++;
     xSemaphoreGive(s_pool_state_mutex);
 
     if (data && len > 0) {
-        unknown_reason_t reason;
-        switch (type) {
-            case TCP_BRIDGE_RESYNC_NO_START:            reason = UNKNOWN_REASON_NO_START;        break;
-            case TCP_BRIDGE_RESYNC_BAD_HEADER_CHECKSUM: reason = UNKNOWN_REASON_HEADER_CHECKSUM;  break;
-            case TCP_BRIDGE_RESYNC_BAD_FRAME_TYPE:      reason = UNKNOWN_REASON_BAD_FRAME_TYPE;   break;
-            case TCP_BRIDGE_RESYNC_BAD_LENGTH:          reason = UNKNOWN_REASON_BAD_LENGTH;       break;
-            case TCP_BRIDGE_RESYNC_BAD_END:             reason = UNKNOWN_REASON_BAD_END;          break;
-            case TCP_BRIDGE_RESYNC_BAD_DATA_CHECKSUM:   reason = UNKNOWN_REASON_DATA_CHECKSUM;    break;
-            case TCP_BRIDGE_RESYNC_BUFFER_OVERFLOW:     reason = UNKNOWN_REASON_BUFFER_OVERFLOW;  break;
-            default:                                    reason = UNKNOWN_REASON_UNEXPECTED;       break;
-        }
-        unknown_buffer_record(data, len, reason);
+        unknown_buffer_record_resync(data, len, result);
     }
 }
 
@@ -168,6 +148,13 @@ static void confirm_ota_image_when_stable(void)
     }
 }
 
+// Runs on the lwIP task each time NTP sets the clock: only hand off
+static void on_time_sync(struct timeval *tv)
+{
+    (void)tv;
+    device_diagnostics_wake();
+}
+
 // ======================================================
 // app_main
 // ======================================================
@@ -223,13 +210,15 @@ void app_main(void)
     // HTTP server (started by WiFi init) registers the /ws/log endpoint
     web_log_init();
 
+    // TCP server setting: read by mDNS (started on WiFi connect) to decide
+    // whether to advertise the bridge, and by the bridge task below
+    tcp_bridge_init();
+
     // Initialize WiFi and provisioning
     ESP_LOGI(TAG, "Initializing WiFi and provisioning...");
-    // Select external antenna on Waveshare ESP32-C6-Zero-B
     ESP_ERROR_CHECK(gpio_reset_pin(GPIO_NUM_7));
     ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_7, 1));
     ESP_ERROR_CHECK(gpio_set_direction(GPIO_NUM_7, GPIO_MODE_OUTPUT));
-    ESP_LOGI(TAG, "External WiFi antenna selected");
     viron_init();
     ESP_ERROR_CHECK(wifi_provisioning_init());
 
@@ -264,6 +253,8 @@ void app_main(void)
 
     // Start NTP time sync
     esp_sntp_config_t sntp_config = ESP_NETIF_SNTP_DEFAULT_CONFIG(NTP_SERVER);
+    // The last-boot time can be published once the clock is set
+    sntp_config.sync_cb = on_time_sync;
     esp_netif_sntp_init(&sntp_config);
     ESP_LOGI(TAG, "NTP sync started with server: %s", NTP_SERVER);
 
@@ -276,7 +267,6 @@ void app_main(void)
         .uart_write = bus_send_message,
         .decode_message = decode_wrapper,
         .led_flash_rx = led_flash_rx,
-        .led_flash_tx = led_flash_tx,
         .on_resync = resync_wrapper,
     };
     esp_err_t bridge_err = tcp_bridge_start(&bridge_config);
@@ -297,10 +287,9 @@ void app_main(void)
     channel_energy_start();
 
     // Periodically log heap stats so a slow leak or fragmentation trend is
-    // visible in the log history before it can exhaust memory and crash.
-    heap_monitor_start();
-
-    // Initialize BLE after the bus bridge; discovery is explicitly requested.
+    // visible in the log history before it can exhaust memory and crash, and
+    // publish the device diagnostics to Home Assistant.
+    device_diagnostics_start();
     ble_manager_init();
 
     confirm_ota_image_when_stable();

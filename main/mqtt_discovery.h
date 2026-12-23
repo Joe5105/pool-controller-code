@@ -68,6 +68,14 @@ void mqtt_publish_valve_discovery_single(int valve_num, const char *valve_name);
 // Publish individual heater discovery (called when heater first publishes state)
 void mqtt_publish_heater_discovery_single(int index);
 
+// States of a heater's Action sensor: whether its output is energised now
+#define HEATER_ACTION_HEATING "Heating"
+#define HEATER_ACTION_IDLE    "Idle"
+
+// Publish a heater's Action enum sensor (HEATER_ACTION_HEATING / _IDLE),
+// reading the "action" field of pool/<id>/heater/<n>/action/state.
+void mqtt_publish_heater_heating_discovery_single(int index);
+
 // Publish gas heater detail discovery: status sensor, water_flow/locked_out binary
 // sensors, and burner sensor — all reading from pool/<id>/heater/<n>/gas_status/state.
 void mqtt_publish_gas_heater_discovery_single(int index);
@@ -77,7 +85,7 @@ void mqtt_publish_gas_heater_discovery_single(int index);
 // published and the spa one retracted, as without separate pool and spa modes.
 void mqtt_publish_heater_setpoint_discovery_single(int index, bool include_spa);
 
-// Retract all of a heater's entities (switch, setpoint numbers, gas heater
+// Retract all of a heater's entities (switch, Action sensor, setpoint numbers, gas heater
 // detail sensors), for a heater the configuration registers say isn't configured.
 void mqtt_remove_heater_discovery(int index);
 
@@ -103,7 +111,6 @@ void mqtt_publish_favourite_discovery_single(const pool_state_t *state);
 // first valid value (see mqtt_publish_chlorinator / mqtt_publish_pump).
 void mqtt_publish_ph_discovery_single(void);
 void mqtt_publish_orp_discovery_single(void);
-void mqtt_publish_viron_setpoint_control(bool ph);
 void mqtt_publish_ph_setpoint_discovery_single(void);
 void mqtt_publish_orp_setpoint_discovery_single(void);
 void mqtt_publish_chlor_output_level_discovery_single(void);
@@ -111,6 +118,7 @@ void mqtt_publish_chlor_stat_discovery_single(chlor_stat_t stat);
 // Chlorinator state JSON field (and entity object_id suffix) for a statistic
 const char *mqtt_chlor_stat_key(chlor_stat_t stat);
 void mqtt_publish_service_mode_discovery_single(void);
+void mqtt_publish_backwash_discovery_single(void);
 
 // Publish the pump entities: the speed sensor always, plus the power and
 // energy sensors when include_power_sensors is true. The pump meters itself,
@@ -120,7 +128,7 @@ void mqtt_publish_service_mode_discovery_single(void);
 // channel's), for a pump that only ever broadcasts speed-only telemetry.
 void mqtt_publish_pump_discovery_single(bool include_power_sensors);
 
+void mqtt_publish_viron_setpoint_control(bool ph);
 void mqtt_publish_viron_ble(void);
 void mqtt_publish_dolphin_ble(void);
-
 #endif // MQTT_DISCOVERY_H

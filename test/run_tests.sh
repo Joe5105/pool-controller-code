@@ -8,6 +8,18 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 SHARED=(log_capture.c unknown_buffer_stub.c nvs_stub.c ../main/nvs_settings.c)
+
+# SANITIZE=1 builds every test with AddressSanitizer and UndefinedBehavior-
+# Sanitizer, so an out-of-bounds read or write, a use after free, or
+# undefined arithmetic (such as shifting a byte into an int's sign bit) stops
+# the test with a report naming the line. UBSan only warns by default;
+# -fno-sanitize-recover makes it fail the test. -g and the frame pointer
+# make the reports name files and lines. On macOS, -g also writes a .dSYM
+# folder next to each binary, removed with it.
+SAN_CFLAGS=()
+if [ "${SANITIZE:-0}" = "1" ]; then
+    SAN_CFLAGS=(-fsanitize=address,undefined -fno-sanitize-recover=undefined -g -fno-omit-frame-pointer)
+fi
 PASS=0
 FAIL=0
 ERRORS=()
@@ -47,14 +59,17 @@ for test_src in test_*.c; do
     # with framing.c - link it in for that one module. The lighting color
     # name table lives in lighting_colors.c, and the channel state name table
     # in channel_states.c; both are needed by message_decoder and
-    # mqtt_commands. message_decoder also feeds filter_pump_type.c.
+    # mqtt_commands, which builds its frames with framing.c too.
+    # message_decoder also feeds filter_pump_type.c. The MQTT modules format
+    # their topics with mqtt_topic.c.
     extra_srcs=()
     extra_cflags=()
     if [ "$module" = "message_decoder" ]; then
         extra_srcs=(../main/framing.c ../main/lighting_colors.c ../main/channel_states.c ../main/filter_pump_type.c ../main/pump_telemetry.c)
     elif [ "$module" = "mqtt_commands" ]; then
-        extra_srcs=(../main/lighting_colors.c ../main/channel_states.c)
+        extra_srcs=(../main/framing.c ../main/mqtt_topic.c ../main/lighting_colors.c ../main/channel_states.c)
     elif [ "$module" = "mqtt_publish" ] || [ "$module" = "mqtt_discovery" ]; then
+        extra_srcs=(../main/mqtt_topic.c)
         # Strip the publishers the test doesn't call, and with them their
         # cJSON and discovery references. Apple's linker spells it -dead_strip.
         if [ "$(uname)" = "Darwin" ]; then
@@ -69,14 +84,14 @@ for test_src in test_*.c; do
     echo "  Compiling: $test_src"
     echo "========================================"
 
-    if gcc -fno-common -I. -I.. ${extra_cflags[@]+"${extra_cflags[@]}"} -o "$binary" "$test_src" "$main_src" ${extra_srcs[@]+"${extra_srcs[@]}"} "${SHARED[@]}" 2>&1; then
+    if gcc -fno-common -I. -I.. ${SAN_CFLAGS[@]+"${SAN_CFLAGS[@]}"} ${extra_cflags[@]+"${extra_cflags[@]}"} -o "$binary" "$test_src" "$main_src" ${extra_srcs[@]+"${extra_srcs[@]}"} "${SHARED[@]}" 2>&1; then
         if "$binary"; then
             PASS=$((PASS + 1))
         else
             FAIL=$((FAIL + 1))
             ERRORS+=("$test_src (test failures)")
         fi
-        rm -f "$binary"
+        rm -rf "$binary" "$binary.dSYM"
     else
         FAIL=$((FAIL + 1))
         ERRORS+=("$test_src (compile error)")
@@ -89,14 +104,14 @@ if [ -f test_framing.c ]; then
     echo "  Compiling: test_framing.c"
     echo "========================================"
 
-    if gcc -fno-common -I. -I.. -o ./run_framing test_framing.c "${SHARED[@]}" 2>&1; then
+    if gcc -fno-common -I. -I.. ${SAN_CFLAGS[@]+"${SAN_CFLAGS[@]}"} -o ./run_framing test_framing.c "${SHARED[@]}" 2>&1; then
         if ./run_framing; then
             PASS=$((PASS + 1))
         else
             FAIL=$((FAIL + 1))
             ERRORS+=("test_framing.c (framing failures)")
         fi
-        rm -f ./run_framing
+        rm -rf ./run_framing ./run_framing.dSYM
     else
         FAIL=$((FAIL + 1))
         ERRORS+=("test_framing.c (compile error)")
@@ -109,14 +124,14 @@ if [ -f test_replay.c ]; then
     echo "  Compiling: test_replay.c"
     echo "========================================"
 
-    if gcc -fno-common -I. -I.. -o ./run_replay test_replay.c ../main/message_decoder.c ../main/framing.c ../main/lighting_colors.c ../main/channel_states.c ../main/filter_pump_type.c ../main/pump_telemetry.c "${SHARED[@]}" 2>&1; then
+    if gcc -fno-common -Werror=override-init -I. -I.. ${SAN_CFLAGS[@]+"${SAN_CFLAGS[@]}"} -o ./run_replay test_replay.c decoder_mocks.c ../main/message_decoder.c ../main/framing.c ../main/lighting_colors.c ../main/channel_states.c ../main/filter_pump_type.c ../main/pump_telemetry.c "${SHARED[@]}" 2>&1; then
         if ./run_replay; then
             PASS=$((PASS + 1))
         else
             FAIL=$((FAIL + 1))
             ERRORS+=("test_replay.c (replay mismatches)")
         fi
-        rm -f ./run_replay
+        rm -rf ./run_replay ./run_replay.dSYM
     else
         FAIL=$((FAIL + 1))
         ERRORS+=("test_replay.c (compile error)")

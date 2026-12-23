@@ -55,18 +55,10 @@ static const char* get_test_device_name(uint16_t addr) {
     return "Unknown";
 }
 
-// Resync type name — must match the resync category keys surfaced elsewhere
-// (pool_state resyncs_* fields and the /status JSON).
+// Resync type name, the same one /status uses as its counter key
 static const char* resync_name(framing_result_t r) {
-    switch (r) {
-        case FRAMING_NO_START_BYTE:       return "no_start";
-        case FRAMING_BAD_HEADER_CHECKSUM: return "header_checksum";
-        case FRAMING_BAD_FRAME_TYPE:      return "bad_frame_type";
-        case FRAMING_BAD_LENGTH:          return "bad_length";
-        case FRAMING_BAD_END_BYTE:        return "bad_end";
-        case FRAMING_BAD_DATA_CHECKSUM:   return "data_checksum";
-        default:                          return "?";
-    }
+    static char buf[24];
+    return framing_result_name(r, buf, sizeof(buf));
 }
 
 static char actual_out[8192];
@@ -348,6 +340,101 @@ static void run_hex_mask_test(int *passed, int *failed) {
     if (ok) (*passed)++; else (*failed)++;
 }
 
+// framing_format_hex_prefix formats the first bytes of a longer frame, as the
+// unknown buffer stores them, masking by the whole frame's length: a 63-char
+// password makes a 77-byte frame, longer than the 64 bytes stored.
+static void run_hex_prefix_test(int *passed, int *failed) {
+    printf("Checking framing_format_hex_prefix ...\n");
+    enum { FRAME_LEN = 77, STORED = 64 };
+    uint8_t frame[FRAME_LEN];
+    memset(frame, 'p', sizeof(frame));
+    const uint8_t header[] = {0x02, 0x00, 0x50, 0x00, 0xF0, 0x80, 0x00, 0x3A,
+                              FRAME_LEN, 0xAA, 0xD1, 0x07};
+    memcpy(frame, header, sizeof(header));
+    frame[FRAME_LEN - 2] = 0xBB;
+    frame[FRAME_LEN - 1] = 0x03;
+
+    // Every value byte among the stored ones is masked, and the output fits
+    // a buffer sized for exactly the stored bytes
+    char expected[STORED * FRAMING_HEX_CHARS_PER_BYTE + 1] =
+        "02 00 50 00 F0 80 00 3A 4D AA D1 07 ";
+    for (int i = (int)sizeof(header); i < STORED; i++) strcat(expected, "** ");
+    char out[STORED * FRAMING_HEX_CHARS_PER_BYTE + 1];
+    int n = framing_format_hex_prefix(frame, FRAME_LEN, STORED, out, sizeof(out));
+    bool ok = strcmp(out, expected) == 0 && n == STORED * FRAMING_HEX_CHARS_PER_BYTE;
+    printf("  cut-short password write masked to the end -> %s\n", ok ? "PASS" : "FAIL");
+    if (!ok) printf("    got:      %s\n    expected: %s\n", out, expected);
+    if (ok) (*passed)++; else (*failed)++;
+
+    // A prefix that stops before the value reads only its own bytes (checked
+    // under ASan, from a heap copy of exactly that many)
+    uint8_t *head = malloc(FRAMING_SECRET_VALUE_OFFSET);
+    memcpy(head, frame, FRAMING_SECRET_VALUE_OFFSET);
+    framing_format_hex_prefix(head, FRAME_LEN, FRAMING_SECRET_VALUE_OFFSET, out, sizeof(out));
+    free(head);
+    ok = strcmp(out, "02 00 50 00 F0 80 00 3A 4D AA D1 07 ") == 0;
+    printf("  prefix ending before the value -> %s\n", ok ? "PASS" : "FAIL");
+    if (!ok) printf("    got:      %s\n", out);
+    if (ok) (*passed)++; else (*failed)++;
+}
+
+static void run_build_test(int *passed, int *failed) {
+    printf("Checking framing_build ...\n");
+    static const uint8_t reg_read[] = {0x14, 0x00};
+    static const uint8_t toggle[] = {0x00};
+    struct {
+        const char *name;
+        uint16_t dst;
+        uint8_t cmd;
+        const uint8_t *payload;
+        int n;
+        const char *expected;
+    } cases[] = {
+        { "register read request", 0xFFFF, 0x39, reg_read, 2,
+          "02 AC 1D FF FF 80 00 39 0E 90 14 00 14 03 " },
+        { "channel toggle", 0xFFFF, 0x10, toggle, 1,
+          "02 AC 1D FF FF 80 00 10 0D 66 00 00 03 " },
+        { "frame with no data", 0xFFFF, 0x15, NULL, 0,
+          "02 AC 1D FF FF 00 00 15 0B E9 03 " },
+        { "frame with data, zero payload", 0x0050, 0x2A, toggle, 0,
+          "02 AC 1D 00 50 80 00 2A 0C D1 00 03 " },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint8_t frame[BUS_MESSAGE_MAX_SIZE];
+        char out[3 * BUS_MESSAGE_MAX_SIZE + 1] = "";
+        int len = framing_build(cases[i].dst, cases[i].cmd, cases[i].payload, cases[i].n,
+                                frame, sizeof(frame));
+        if (len > 0) {
+            framing_format_hex(frame, len, out, sizeof(out));
+        }
+        bool ok = strcmp(out, cases[i].expected) == 0;
+
+        // The parser must accept what the builder makes
+        framing_buffer_t fb;
+        uint8_t parsed[BUS_MESSAGE_MAX_SIZE];
+        int parsed_len = 0;
+        framing_init(&fb);
+        ok = ok && framing_add_bytes(&fb, frame, len) &&
+             framing_process_next(&fb, parsed, &parsed_len) == FRAMING_FRAME_READY &&
+             parsed_len == len;
+
+        printf("  %s -> %s\n", cases[i].name, ok ? "PASS" : "FAIL");
+        if (!ok) printf("    got:      %s\n    expected: %s\n", out, cases[i].expected);
+        if (ok) (*passed)++; else (*failed)++;
+    }
+
+    // Frames that don't fit are refused
+    uint8_t small[FRAMING_MIN_DATA_LEN + 1];
+    static uint8_t big[UINT8_MAX];
+    uint8_t out[BUS_MESSAGE_MAX_SIZE];
+    bool ok = framing_build(0xFFFF, 0x39, reg_read, 2, small, sizeof(small)) == -1 &&
+              framing_build(0xFFFF, 0x39, big, UINT8_MAX - FRAMING_MIN_DATA_LEN + 1, out, sizeof(out)) == -1 &&
+              framing_build(0xFFFF, 0x39, big, UINT8_MAX - FRAMING_MIN_DATA_LEN, out, sizeof(out)) == UINT8_MAX &&
+              framing_build(0xFFFF, 0x39, reg_read, -1, out, sizeof(out)) == -1;
+    printf("  refuses frames that don't fit -> %s\n", ok ? "PASS" : "FAIL");
+    if (ok) (*passed)++; else (*failed)++;
+}
+
 // Feed `n` bytes through a fresh parser, split into chunks at the given sorted
 // byte offsets (draining after each chunk), and write only the ordered
 // "Decoded:" lines to `out`. num_splits==0 means feed everything in one shot.
@@ -493,6 +580,8 @@ int main(int argc, char **argv) {
                                "frames/chunked_reassembly_output.txt", bless, &passed, &failed);
     run_overflow_test(&passed, &failed);
     run_hex_mask_test(&passed, &failed);
+    run_hex_prefix_test(&passed, &failed);
+    run_build_test(&passed, &failed);
 
     // Property test: feeding the same bytes split at any boundary must recover
     // the same frames. Runs over the existing whole-line captures only (no '|').

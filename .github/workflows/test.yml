@@ -3,14 +3,28 @@ name: Host tests
 on:
   push:
   pull_request:
+  # components.yml starts it on the PRs it opens, whose pushes trigger no
+  # workflows
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   test-suite:
     name: Test Suite
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Run host-based test suite
         working-directory: test
         run: ./run_tests.sh
+
+      # The same suite built with AddressSanitizer and UBSan: the decoder
+      # parses untrusted bytes off the bus, and an out-of-bounds read there
+      # passes an ordinary test unnoticed. On Linux, ASan also reports
+      # memory leaks when each test exits.
+      - name: Run host-based test suite with sanitizers
+        working-directory: test
+        run: SANITIZE=1 ./run_tests.sh

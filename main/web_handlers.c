@@ -2,20 +2,24 @@
 #include "ble_manager.h"
 #include "viron_ble.h"
 #include "viron_trace.h"
+#include "mqtt_commands.h"
 #include "config.h"
-#include "web_origin.h"
 #include "wifi_provisioning.h"
 #include "pool_state.h"
 #include "mqtt_poolclient.h"
-#include "mqtt_commands.h"
 #include "mqtt_discovery.h"
 #include "message_decoder.h"
+#include "device_address.h"
 #include "unknown_buffer.h"
+#include "framing.h"
 #include "device_serial.h"
 #include "firmware_update.h"
 #include "firmware_version.h"
 #include "usage_report.h"
 #include "web_log.h"
+#include "web_origin.h"
+#include "tcp_bridge.h"
+#include "system_clock.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_timer.h"
@@ -93,12 +97,12 @@ typedef enum {
     PAGE_HOME,
     PAGE_WIFI,
     PAGE_MQTT,
-    PAGE_BLE,
     PAGE_FIRMWARE,
     PAGE_DEVICE,
     PAGE_STATUS,
     PAGE_UNKNOWN,
     PAGE_LOG,
+    PAGE_BLE,
     PAGE_COUNT
 } web_page_t;
 
@@ -112,12 +116,12 @@ static const struct {
 } NAV_ITEMS[PAGE_COUNT] = {
     [PAGE_HOME]     = { NULL,          "/",                  "gauge",    "Dashboard" },
     [PAGE_WIFI]     = { "Settings",    "/wifi",              "wifi",     "WiFi" },
-    [PAGE_BLE]      = { NULL,          "/ble",               "bluetooth","Bluetooth" },
     [PAGE_MQTT]     = { NULL,          "/mqtt_config",       "mqtt",     "MQTT" },
     [PAGE_FIRMWARE] = { NULL,          "/update",            "download", "Firmware" },
     [PAGE_DEVICE]   = { NULL,          "/device",            "cpu",      "Device" },
     [PAGE_STATUS]   = { "Diagnostics", "/status_view",       "braces",   "Status JSON" },
     [PAGE_UNKNOWN]  = { NULL,          "/unknown_msgs_view", "help",     "Unknown messages" },
+    [PAGE_BLE] = { NULL, "/ble", "bluetooth", "Bluetooth" },
     [PAGE_LOG]      = { NULL,          "/log_view",          "terminal", "Debug log" },
 };
 
@@ -201,12 +205,30 @@ static void send_page_end(httpd_req_t *req)
     httpd_resp_send_chunk(req, NULL, 0);
 }
 
-// A page whose whole body is one fixed string.
+// Links a page's own script, static/<name>.js (listed in PAGE_SCRIPTS), at
+// this point in the page, with the same ?v=<build hash> as app.js. data_attrs
+// passes it values from config.h as attributes such as " data-poll-ms='1000'",
+// which the script reads from document.currentScript.dataset; NULL for none.
+static void send_page_script(httpd_req_t *req, const char *name, const char *data_attrs)
+{
+    send_str(req, "<script src='/static/");
+    send_str(req, name);
+    send_str(req, ".js?v=");
+    send_str(req, asset_version());
+    send_str(req, "'");
+    send_str(req, data_attrs);
+    send_str(req, "></script>");
+}
+
+// A page whose whole body is one fixed string, followed by its script (see
+// send_page_script).
 static esp_err_t send_static_page(httpd_req_t *req, const char *title, web_page_t page,
-                                  const char *body)
+                                  const char *body, const char *script,
+                                  const char *script_data_attrs)
 {
     send_page_start(req, title, page);
     send_str(req, body);
+    send_page_script(req, script, script_data_attrs);
     send_page_end(req);
     return ESP_OK;
 }
@@ -294,129 +316,11 @@ static const char DASHBOARD_PAGE_HEAD[] =
     "<div class='chips'>";
 
 static const char DASHBOARD_PAGE_BODY[] =
-    "<a id='ble-chip' class='chip' href='/ble' hidden></a>"
+    "<span id='clock-chip' class='chip' hidden></span>"
     "<a id='fw-chip' class='chip' href='/update' hidden></a>"
     "</div>"
     "<div id='err' role='alert' data-variant='danger' hidden class='mb-4'></div>"
-    "<div id='cards' class='cards'><p class='muted'>Loading&hellip;</p></div>"
-    "<script>"
-    "(function(){"
-    "const $=id=>document.getElementById(id);"
-    "const esc=s=>{const e=document.createElement('i');e.textContent=s;return e.innerHTML;};"
-    "const pill=s=>'<span class=\"pill '+(s==='Off'?'off':/^Auto/.test(s)?'auto':'')+'\">'+esc(s)+'</span>';"
-    // k is escaped here; v is HTML the caller has built (escaping any device strings)
-    "const row=(k,v,sub,mono)=>'<li><span>'+esc(k)+(sub?'<span class=\"sub'+(mono?' mono':'')+'\">'+esc(sub)+'</span>':'')+'</span><span>'+v+'</span></li>';"
-    "const rows=r=>r?'<ul class=\"rows\">'+r+'</ul>':'';"
-    "const card=(icon,title,body)=>'<section class=\"card\"><h2><i class=\"i i-'+icon+'\" aria-hidden=\"true\"></i>'+title+'</h2>'+body+'</section>';"
-    "function render(d){"
-    // Readings are always °C on the bus; the scale only sets how the
-    // Touchscreen displays them, so convert to match it.
-    "const F=d.temperature.scale==='Fahrenheit';"
-    "const t=v=>F?Math.round(v*9/5+32)+'°F':v+'°C';"
-    "const out=[];"
-    // Temperature: the first connected sensor large, the rest and the heaters as rows
-    "const temps=[];"
-    "d.devices.forEach(dv=>{if(!('temperature1' in dv))return;const multi='temperature2' in dv;"
-    "[1,2].forEach(n=>{if(n===2&&!multi)return;"
-    "temps.push({name:dv.name+(multi?' sensor '+n:''),on:dv['temperature'+n+'_connected'],v:dv['temperature'+n]});});});"
-    "const main=temps.find(x=>x.on);let h='',r='';"
-    "if(main)h+='<div class=\"big\">'+t(main.v)+'</div><p class=\"muted small\">'+esc(main.name)+'</p>';"
-    "temps.forEach(x=>{if(x!==main)r+=row(x.name,x.on?t(x.v):'<span class=\"muted\">Not connected</span>');});"
-    "d.heaters.forEach(ht=>{const sp='pool_setpoint' in ht?(F"
-    "?'Pool '+ht.pool_setpoint_f+'°F · Spa '+ht.spa_setpoint_f+'°F'"
-    ":'Pool '+ht.pool_setpoint+'°C · Spa '+ht.spa_setpoint+'°C'):'';"
-    "r+=row('Heater '+(ht.index+1),ht.state?pill(ht.state):'',sp);});"
-    "h+=rows(r);if(h)out.push(card('temp','Temperature',h));"
-    // Water chemistry
-    "const c=d.chlorinator;const v=d.viron||{};h='';r='';"
-    "const bc=$('ble-chip');let bt='BLE not configured',bd='';"
-    "if(v.configured){if(v.fresh){"
-    "bt='Viron BLE'+(typeof v.rssi==='number'?', '+v.rssi+' dBm':' ready');"
-    "bd=typeof v.rssi==='number'&&v.rssi<=-85?'warn':'ok';"
-    "}else if(v.busy){bt='Viron BLE reading';bd='warn';}"
-    "else if(v.valid){bt='Viron BLE stale';bd='warn';}"
-    "else if(v.error){bt='Viron BLE unavailable';bd='bad';}"
-    "else{bt=v.poll_enabled?'Viron BLE awaiting data':'Viron BLE polling off';}}"
-    "bc.innerHTML='<span class=\"dot '+bd+'\"></span>'+esc(bt);"
-    "bc.title=v.configured&&v.valid?'Last successful read '+v.age_seconds+'s ago; RSSI from that connection':'Bluetooth settings';"
-    "bc.hidden=false;"
-    "const met=(v,u,lbl,sp)=>'<div class=\"metric\"><b>'+(v!=null?v+(u?'<small> '+u+'</small>':''):'—')+'</b>'"
-    "+'<span class=\"muted small\">'+lbl+(sp!=null?' · target '+sp:'')+'</span></div>';"
-    "const ph=v=>v!=null?v.toFixed(1):v;"
-    "if(c.ph_reading!=null||c.ph_setpoint!=null||c.orp_reading!=null||c.orp_setpoint!=null)"
-    "h+='<div class=\"metrics\">'+met(ph(c.ph_reading),'','pH',ph(c.ph_setpoint))+met(c.orp_reading,'mV','ORP',c.orp_setpoint)+'</div>';"
-    "if(c.ph_control&&c.ph_setpoint!=null)r+=row('pH target control','<button type=\"button\" id=\"ph-target\">Set target</button>', 'Remote range 7.2–7.8');"
-    "if(c.orp_control&&c.orp_setpoint!=null)r+=row('ORP target control','<button type=\"button\" id=\"orp-target\">Set target</button>', '200–800 mV · device limits');"
-    "const rng=(lo,hi,u)=>(lo!=null?lo+u:'—')+' – '+(hi!=null?hi+u:'—');"
-    "if(c.ph_lowest!=null||c.ph_highest!=null)r+=row('pH range measured',rng(c.ph_lowest,c.ph_highest,''));"
-    "if(c.orp_lowest!=null||c.orp_highest!=null)r+=row('ORP range measured',rng(c.orp_lowest,c.orp_highest,' mV'));"
-    "if(c.cell_running_time!=null)r+=row('Cell running time',c.cell_running_time+' h');"
-    "if(c.low_salt_cell_running_time!=null)r+=row('Low salt cell running time',c.low_salt_cell_running_time+' h');"
-    "if(c.previous_day_cell_load!=null)r+=row('Previous day cell load',c.previous_day_cell_load+'%');"
-    "if(c.chlor_output_level!=null)r+=row('Chlorine output level',c.chlor_output_level);"
-    // The bus remains authoritative for existing chemistry fields. Add
-    // only complementary Viron readings, with independent sample freshness.
-    "if(v.configured){"
-    "const bp=(s,cls)=>'<span class=\"pill '+cls+'\">'+esc(s)+'</span>';"
-    "if(v.fresh){"
-    "r+=row('Chlorinator cell',bp(v.cell_running?'Producing':'Idle',v.cell_running?'':'off'),'Bluetooth');"
-    "r+=row('Chlorine status',bp(v.chlorine_text||'Unknown',!v.chemistry_valid||!v.chemistry_current||v.chlorine_text==='No measurement'?'off':v.chlorine_text==='OK'?'':'warn'));"
-    "r+=row('Chemistry readings',bp(!v.chemistry_valid?'Invalid':v.chemistry_current?'Current':'Not current',v.chemistry_valid&&v.chemistry_current?'':'warn'));"
-    "r+=row('Low salt warning',bp(v.low_salt?'Low salt':'None reported',v.low_salt?'warn':'off'));"
-    "if(v.info_message!==0&&!v.low_salt)r+=row('Chlorinator message',esc(v.info_text||'Unknown'));"
-    "r+=row('Cell reversals',esc(v.reversals));"
-    "r+=row('Acid dosing inhibit',esc(v.acid_inhibit_text||'Unknown')+(v.acid_inhibit_status===2?' · '+v.acid_inhibit_minutes+' min':''));"
-    "r+=row('BLE updated',esc(v.age_seconds)+'s ago');"
-    "}else{r+=row('Bluetooth telemetry','<a href=\"/ble\" class=\"muted\">'+esc(v.valid?'Stale':v.error?'Unavailable':v.busy?'Reading…':'Awaiting data')+'</a>');}}"
-    "h+=rows(r);if(h)out.push(card('droplet','Water chemistry',h));"
-    // Equipment
-    "r='';const p=d.pump||{};"
-    "d.channels.forEach(x=>r+=row(x.name||x.type,pill(x.state)));"
-    "(d.valves||[]).forEach(x=>r+=row(x.name,pill(x.state)));"
-    "if(p.speed_rpm!=null)r+=row('Pump speed',p.speed_rpm+' rpm');"
-    "if(p.power_watts!=null)r+=row('Pump power',p.power_watts+' W');"
-    "if(r)out.push(card('fan','Equipment',rows(r)));"
-    // Lighting
-    "r='';"
-    "d.lighting.forEach(z=>{let s=z.state;if(z.active&&z.color)s+=' · '+z.color;r+=row(z.name||'Zone '+z.zone,pill(s));});"
-    "if(d.multicolor_light_type)r+=row('Multicolor light type',esc(d.multicolor_light_type));"
-    "if(r)out.push(card('bulb','Lighting',rows(r)));"
-    // Timers
-    "r='';"
-    "(d.timers||[]).forEach(x=>r+=row(x.start+' – '+x.stop,'<span class=\"mono small muted\">'+esc(x.days)+'</span>','Timer '+x.num));"
-    "if(r)out.push(card('clock','Timers',rows(r)));"
-    // Devices seen on the bus, this bridge included
-    "r='';"
-    "d.devices.forEach(dv=>r+=row(dv.name,dv.firmware_version?'v'+esc(dv.firmware_version):"
-    "'<span class=\"muted\">—</span>',dv.address,true));"
-    "if(r)out.push(card('cpu','Devices',rows(r)));"
-    "$('cards').innerHTML=out.length?out.join(''):"
-    "'<p class=\"muted\">No pool data yet. Readings appear here as the controller reports them on the bus.</p>';"
-    "if($('ph-target'))$('ph-target').onclick=()=>setTarget(true,c.ph_setpoint);"
-    "if($('orp-target'))$('orp-target').onclick=()=>setTarget(false,c.orp_setpoint);"
-    "$('mode').innerHTML=(d.mode?'<span class=\"pill auto\">'+esc(d.mode)+' mode</span>':'')+(d.service_mode?' <span class=\"pill warn\">Service mode</span>':'');"
-    "const age=d.time_since_last_update;"
-    "$('updated').textContent=!age||age==='Never'?'No bus data yet':'Bus updated '+age;}"
-    "async function setTarget(ph,current){const label=ph?'pH':'ORP';"
-    "const value=prompt(label+' target ('+(ph?'7.2–7.8, step 0.1':'200–800 mV, step 5')+')',current);"
-    "if(value===null||!confirm('Change '+label+' target to '+value+'? This changes chemical dosing.'))return;"
-    "try{const r=await fetch('/chlorinator/target?kind='+(ph?'ph':'orp'),{method:'POST',headers:{'X-Pool-Control':'1'},body:value});"
-    "const j=await r.json();alert(j.success?'Command transmitted. Check the reported target for confirmation.':'Rejected or failed; check range and device status.');load();}"
-    "catch(e){alert('Command outcome unknown; check the reported target before retrying.');}}"
-    "let busy=false;"
-    "function load(){if(busy||document.hidden)return;busy=true;"
-    "fetch('/status').then(r=>{if(!r.ok)throw new Error('HTTP '+r.status);return r.json();})"
-    ".then(d=>{render(d);$('err').hidden=true;})"
-    ".catch(e=>showAlert($('err'),\"Couldn't load pool status: \"+e.message,'danger'))"
-    ".finally(()=>{busy=false;});}"
-    "load();setInterval(load," STR(WEB_DASHBOARD_REFRESH_MS) ");"
-    "document.addEventListener('visibilitychange',load);"
-    "fetch('/update/check').then(r=>r.json()).then(u=>{const c=$('fw-chip');"
-    "if(u.update_available)c.innerHTML='<span class=\"dot warn\"></span>Update available: '+esc(u.latest);"
-    "else if(u.checked)c.innerHTML='<span class=\"dot ok\"></span>Firmware up to date';"
-    "else return;c.hidden=false;}).catch(()=>{});"
-    "})();"
-    "</script>";
+    "<div id='cards' class='cards'><p class='muted'>Loading&hellip;</p></div>";
 
 static esp_err_t home_get_handler(httpd_req_t *req)
 {
@@ -442,6 +346,10 @@ static esp_err_t home_get_handler(httpd_req_t *req)
     send_str(req, "</a>");
 
     send_str(req, DASHBOARD_PAGE_BODY);
+    send_page_script(req, "dashboard",
+                     " data-refresh-ms='" STR(WEB_DASHBOARD_REFRESH_MS) "'"
+                     " data-stale-s='" STR(WEB_DASHBOARD_STALE_S) "'"
+                     " data-drift-warn-min='" STR(WEB_CLOCK_DRIFT_WARN_MIN) "'");
     send_page_end(req);
     conn_status_free(&conn);
     return ESP_OK;
@@ -471,6 +379,11 @@ static const char DEVICE_PAGE_HEALTH[] =
     "</section>"
     "<section class='card'><h2><i class='i i-chart' aria-hidden='true'></i>Anonymous usage reporting</h2>";
 
+// Closes the usage card and opens the TCP bridge card
+static const char DEVICE_PAGE_BRIDGE[] =
+    "</section>"
+    "<section class='card'><h2><i class='i i-terminal' aria-hidden='true'></i>TCP bridge</h2>";
+
 static const char DEVICE_PAGE_TAIL[] =
     "</section>"
     "<section class='card danger'><h2><i class='i i-alert' aria-hidden='true'></i>Danger zone</h2>"
@@ -481,42 +394,13 @@ static const char DEVICE_PAGE_TAIL[] =
     "Resetting restarts the device.</span>"
     "<button type='button' id='haResetBtn' class='outline' data-variant='danger'>Reset entities</button></div>"
     "<div id='dangerStatus' role='alert' hidden class='mt-2'></div>"
-    "</section></div>"
-    "<script>"
-    "fetch('/status').then(r=>r.json()).then(d=>{"
-    "if(d.message_counts)document.getElementById('msgs').textContent=messageSummary(d.message_counts);"
-    "if(d.resyncs)document.getElementById('resyncs').textContent=resyncSummary(d.resyncs);"
-    "const m=d.memory;"
-    "if(m)document.getElementById('mem').textContent=m.free_heap+' free (min '+m.min_free_heap+')';"
-    "const devs=d.devices||[];"
-    "if(devs.length){const tb=document.getElementById('devMsgsBody');"
-    "for(const v of devs){const c=v.message_counts||{},tr=tb.insertRow();"
-    "const n=tr.insertCell();n.textContent=v.name+' ';"
-    "const a=document.createElement('span');a.className='muted mono';a.textContent=v.address;n.appendChild(a);"
-    "for(const k of['decoded','unknown']){const td=tr.insertCell();td.className='num';"
-    "td.textContent=(c[k]||0).toLocaleString();}}"
-    "document.getElementById('devMsgs').hidden=false;}"
-    "}).catch(()=>{['msgs','resyncs','mem'].forEach(id=>document.getElementById(id).textContent='Unavailable');});"
-    "(function(){"
-    "const s=document.getElementById('dangerStatus');"
-    "document.getElementById('rebootBtn').addEventListener('click',function(){"
-    "if(!confirm('Restart the device now?'))return;"
-    // A network error means the device restarted before the response
-    // arrived, so treat it the same as success.
-    "fetch('/reboot',{method:'POST'}).then(r=>r.json()).then(function(){"
-    "restartReload(s);"
-    "}).catch(function(){restartReload(s);});});"
-    "document.getElementById('haResetBtn').addEventListener('click',function(){"
-    "if(!confirmRestart('Delete and re-create the Home Assistant entities? Their entity IDs will change.'))return;"
-    "showAlert(s,'Clearing entities...');"
-    // The device restarts once the entities are cleared, so a failed
-    // request means the same thing here as it does for a reboot.
-    "fetch('/ha-reset',{method:'POST'}).then(r=>r.json()).then(function(d){"
-    "if(d.success){restartReload(s,'Entities cleared.');}"
-    "else{showAlert(s,'Error: '+d.message,'danger');}"
-    "}).catch(function(){restartReload(s,'Entities cleared.');});});"
-    "})();"
-    "</script>";
+    "</section></div>";
+
+static const char TCP_BRIDGE_DESC[] =
+    "<p>Raw access to the pool bus on TCP port " STR(TCP_BRIDGE_PORT) ", for <code>nc</code> and "
+    "scripts. It streams the full device log and sends any hex frame typed into it to the bus. "
+    "It has no password, so anyone on your network can use it while it is on: leave it off unless "
+    "you need it. The <a href='/log_view'>Debug log</a> page does the same in the browser.</p>";
 
 static const char USAGE_REPORT_DESC[] =
     "<p>Help shape the project by showing how many devices run each "
@@ -583,7 +467,12 @@ static esp_err_t device_get_handler(httpd_req_t *req)
     send_settings_toggle(req, "usageReport", "/usage_report",
                          "Share anonymous usage",
                          usage_report_get_enabled(), USAGE_REPORT_DESC);
+    send_str(req, DEVICE_PAGE_BRIDGE);
+    send_settings_toggle(req, "tcpBridge", "/tcp_bridge",
+                         "Enable TCP bridge",
+                         tcp_bridge_get_enabled(), TCP_BRIDGE_DESC);
     send_str(req, DEVICE_PAGE_TAIL);
+    send_page_script(req, "device", NULL);
     send_page_end(req);
 
     conn_status_free(&conn);
@@ -620,44 +509,10 @@ static const char WIFI_PAGE_FORM[] =
     "</div>"
     "<div class='toolbar'>"
     "<button type='submit'>Connect</button>"
-    "<button type='button' id='retryScan' class='outline' hidden onclick='scanWiFi()'>Scan again</button>"
+    "<button type='button' id='retryScan' class='outline' hidden>Scan again</button>"
     "</div>"
     "<div id='status' role='alert' hidden></div>"
-    "</form>"
-    "<script>"
-    "function showStatus(msg,isError){showAlert(document.getElementById('status'),msg,isError?'danger':'success');}"
-    // /scan answers 202 while the scan is still running; poll until the list arrives.
-    "function scanWiFi(){"
-        "const s=document.getElementById('ssid');"
-        "s.innerHTML='<option value=\"\">Scanning...</option>';"
-        "document.getElementById('retryScan').hidden=true;"
-        "const poll=()=>fetch('/scan')"
-        ".then(r=>{if(r.status===202)return new Promise(ok=>setTimeout(ok," STR(WIFI_SCAN_POLL_MS) ")).then(poll);"
-        "if(!r.ok)throw new Error('Scan failed ('+r.status+')');return r.json();});"
-        "poll().then(data=>{"
-            "s.innerHTML='';"
-            "data.forEach(n=>{const o=document.createElement('option');o.value=n.ssid;"
-            "o.text=n.ssid+' ('+n.rssi+' dBm'+(n.rssi<" STR(WIFI_RSSI_WEAK_DBM) "?', weak':'')+')'+(n.current?' \\u2713':'');"
-            "if(n.current)o.selected=true;s.appendChild(o);});})"
-        ".catch(e=>{"
-            "s.innerHTML='<option value=\"\">No networks found</option>';"
-            "showStatus(e.message,true);"
-            "document.getElementById('retryScan').hidden=false;});}"
-    "document.getElementById('wifiForm').onsubmit=function(e){"
-        "e.preventDefault();const ssid=document.getElementById('ssid').value;"
-        "const pass=document.getElementById('password').value;"
-        "if(!confirmRestart('Connect to '+ssid+'?'))return false;"
-        "const st=document.getElementById('status');showAlert(st,'Saving\\u2026');"
-        // The device comes back on the chosen network, likely at a new
-        // address, so open it by its mDNS name rather than reloading here.
-        "const host=this.dataset.host;"
-        "fetch('/provision',{method:'POST',headers:{'Content-Type':'application/json'},"
-        "body:JSON.stringify({ssid:ssid,password:pass})}).then(r=>r.json()).then(data=>{"
-        "if(data.success){restartReload(st,'Saved.',host?'http://'+host+'.local/':'');}"
-        "else{showStatus('Failed: '+data.message,true);}}).catch(e=>{"
-        "showStatus('Error: '+e,true);});return false;};"
-    "scanWiFi();"
-    "</script>";
+    "</form>";
 
 static esp_err_t wifi_get_handler(httpd_req_t *req)
 {
@@ -668,18 +523,12 @@ static esp_err_t wifi_get_handler(httpd_req_t *req)
     send_wifi_chip(req, &conn, NULL);
     send_str(req, "</div>");
     send_str(req, conn.wifi_weak ? WIFI_WEAK_NOTE : NULL);
-    send_str(req, "<div class='stack'><form id='wifiForm' class='card narrow' data-host='");
+    send_str(req, "<form id='wifiForm' class='card narrow' data-host='");
     send_str(req, wifi_get_mdns_hostname());   // generated name: no escaping needed
     send_str(req, "'>");
     send_str(req, WIFI_PAGE_FORM);
-    send_str(req, "<section class='card narrow'><h2><i class='i i-wifi' aria-hidden='true'></i>Radio antenna</h2><dl class='kv'>");
-    send_kv(req, "Selected antenna", wifi_antenna_external() ? "External" : "Internal");
-    char fallback[24];
-    snprintf(fallback, sizeof(fallback), "%u", wifi_antenna_fallback_count());
-    send_kv(req, "Fallbacks since boot", fallback);
-    send_kv(req, "Selection mode", "Automatic");
-    send_str(req, "</dl><p class='muted small mt-4'>External preferred at boot. The controller can switch antennas after an extended WiFi outage. The antenna is shared by WiFi and Bluetooth; selection shown is the firmware's setting at page load.</p>"
-                  "<a class='button outline' href='/wifi'>Refresh antenna status</a></section></div>");
+    send_page_script(req, "wifi", " data-scan-poll-ms='" STR(WIFI_SCAN_POLL_MS) "'"
+                                  " data-rssi-weak-dbm='" STR(WIFI_RSSI_WEAK_DBM) "'");
     send_page_end(req);
     conn_status_free(&conn);
     return ESP_OK;
@@ -832,7 +681,6 @@ static esp_err_t scan_get_handler(httpd_req_t *req)
             .channel = 0,
             .show_hidden = false,
             .scan_type = WIFI_SCAN_TYPE_ACTIVE,
-            // Use the driver default active scan timings for BLE coexistence.
         };
 
         // Marked running before starting, so a fast done event isn't missed.
@@ -863,10 +711,6 @@ static esp_err_t scan_get_handler(httpd_req_t *req)
 
 static esp_err_t provision_post_handler(httpd_req_t *req)
 {
-    if (!web_origin_request_allowed(req)) {
-        httpd_resp_set_status(req, "403 Forbidden");
-        return httpd_resp_sendstr(req, "Cross-site request rejected");
-    }
     char content[HTTP_PROVISION_BUFFER_SIZE];
     int ret = httpd_req_recv(req, content, sizeof(content) - 1);
     if (ret <= 0) {
@@ -922,10 +766,10 @@ static esp_err_t provision_post_handler(httpd_req_t *req)
 // Pool Status Handler
 // ======================================================
 
-static const seen_device_t *find_seen_device(const pool_state_t *st, uint8_t hi, uint8_t lo)
+static const seen_device_t *find_seen_device(const pool_state_t *st, uint16_t addr)
 {
     for (int i = 0; i < st->num_seen_devices; i++) {
-        if (st->seen_devices[i].addr_hi == hi && st->seen_devices[i].addr_lo == lo) {
+        if (addr_from_bytes(st->seen_devices[i].addr_hi, st->seen_devices[i].addr_lo) == addr) {
             return &st->seen_devices[i];
         }
     }
@@ -961,11 +805,19 @@ static esp_err_t status_get_handler(httpd_req_t *req)
 {
     const esp_app_desc_t *app_desc = esp_app_get_description();
 
+    // A snapshot, so the JSON is built without holding the state mutex. It goes
+    // on the heap: the whole state is too big to copy onto the httpd stack
+    pool_state_t *state = malloc(sizeof(*state));
+    if (!state) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
+        return ESP_FAIL;
+    }
     if (xSemaphoreTake(s_pool_state_mutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) != pdTRUE) {
+        free(state);
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to acquire state mutex");
         return ESP_FAIL;
     }
-    pool_state_t state = s_pool_state;
+    *state = s_pool_state;
     xSemaphoreGive(s_pool_state_mutex);
 
     cJSON *root = cJSON_CreateObject();
@@ -982,27 +834,26 @@ static esp_err_t status_get_handler(httpd_req_t *req)
 
     // Message decode counters
     cJSON *msg_counts = cJSON_CreateObject();
-    cJSON_AddNumberToObject(msg_counts, "decoded", state.messages_decoded_total);
-    cJSON_AddNumberToObject(msg_counts, "unknown", state.messages_unknown_total);
+    cJSON_AddNumberToObject(msg_counts, "decoded", state->messages_decoded_total);
+    cJSON_AddNumberToObject(msg_counts, "unknown", state->messages_unknown_total);
     cJSON_AddItemToObject(root, "message_counts", msg_counts);
 
     // Frame resync counters (bridge reassembly layer; see pool_state.h)
     cJSON *resyncs = cJSON_CreateObject();
-    cJSON_AddNumberToObject(resyncs, "total",           state.resyncs_total);
-    cJSON_AddNumberToObject(resyncs, "no_start",        state.resyncs_no_start);
-    cJSON_AddNumberToObject(resyncs, "header_checksum", state.resyncs_bad_header_checksum);
-    cJSON_AddNumberToObject(resyncs, "bad_frame_type",  state.resyncs_bad_frame_type);
-    cJSON_AddNumberToObject(resyncs, "bad_length",      state.resyncs_bad_length);
-    cJSON_AddNumberToObject(resyncs, "bad_end",         state.resyncs_bad_end);
-    cJSON_AddNumberToObject(resyncs, "data_checksum",   state.resyncs_bad_data_checksum);
-    cJSON_AddNumberToObject(resyncs, "buffer_overflow", state.resyncs_buffer_overflow);
-    cJSON_AddNumberToObject(resyncs, "unexpected",      state.resyncs_unexpected);
+    cJSON_AddNumberToObject(resyncs, "total", state->resyncs_total);
+    for (int r = 0; r < FRAMING_RESULT_COUNT; r++) {
+        if (framing_result_is_resync(r)) {
+            char name_buf[24];
+            cJSON_AddNumberToObject(resyncs, framing_result_name(r, name_buf, sizeof(name_buf)),
+                                    state->resyncs[r]);
+        }
+    }
     cJSON_AddItemToObject(root, "resyncs", resyncs);
 
     // Devices observed on the bus
     cJSON *devices = cJSON_CreateArray();
-    for (int i = 0; i < state.num_seen_devices; i++) {
-        const seen_device_t *d = &state.seen_devices[i];
+    for (int i = 0; i < state->num_seen_devices; i++) {
+        const seen_device_t *d = &state->seen_devices[i];
         char addr_str[8], name_buf[16];
         snprintf(addr_str, sizeof(addr_str), "0x%02X%02X", d->addr_hi, d->addr_lo);
         const char *name = get_device_name(d->addr_hi, d->addr_lo, name_buf, sizeof(name_buf));
@@ -1036,26 +887,30 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     // Temperature scale (per-heater setpoints live in the heaters[] array below;
     // current readings live per-device above).
     cJSON *temperature = cJSON_CreateObject();
-    cJSON_AddStringToObject(temperature, "scale", state.temp_scale_fahrenheit ? "Fahrenheit" : "Celsius");
+    cJSON_AddStringToObject(temperature, "scale", state->temp_scale_fahrenheit ? "Fahrenheit" : "Celsius");
     cJSON_AddItemToObject(root, "temperature", temperature);
 
-    // Heaters (configured heaters that have on/off state and/or setpoints)
+    // Heaters (configured heaters that have on/off state, heating and/or setpoints)
     cJSON *heaters_arr = cJSON_CreateArray();
     for (int i = 0; i < MAX_HEATERS; i++) {
         bool config_known;
-        if (!heater_configured(&state, i, &config_known)) {
+        if (!heater_configured(state, i, &config_known)) {
             continue;
         }
-        if (!state.heaters[i].valid && !heater_setpoint_valid(&state.heaters[i])) {
+        if (!state->heaters[i].valid && !state->heaters[i].heating_valid &&
+            !heater_setpoint_valid(&state->heaters[i])) {
             continue;
         }
         cJSON *heater = cJSON_CreateObject();
         cJSON_AddNumberToObject(heater, "index", i);
-        if (state.heaters[i].valid) {
-            cJSON_AddStringToObject(heater, "state", state.heaters[i].on ? "On" : "Off");
+        if (state->heaters[i].valid) {
+            cJSON_AddStringToObject(heater, "state", state->heaters[i].on ? "On" : "Off");
         }
-        if (state.heaters[i].gas_heater_valid) {
-            const pool_heater_t *h = &state.heaters[i];
+        if (state->heaters[i].heating_valid) {
+            cJSON_AddBoolToObject(heater, "heating", state->heaters[i].heating);
+        }
+        if (state->heaters[i].gas_heater_valid) {
+            const pool_heater_t *h = &state->heaters[i];
             cJSON *gs = cJSON_CreateObject();
             cJSON_AddStringToObject(gs, "status",
                 h->status < HEATER_STATUS_NAME_COUNT ? HEATER_STATUS_NAMES[h->status] : "unknown");
@@ -1068,28 +923,28 @@ static esp_err_t status_get_handler(httpd_req_t *req)
             cJSON_AddBoolToObject(gs, "cooling_available", h->cooling_available);
             cJSON_AddItemToObject(heater, "gas_status", gs);
         }
-        if (heater_setpoint_valid(&state.heaters[i])) {
-            cJSON_AddNumberToObject(heater, "pool_setpoint",   state.heaters[i].pool_setpoint);
-            cJSON_AddNumberToObject(heater, "spa_setpoint",    state.heaters[i].spa_setpoint);
-            cJSON_AddNumberToObject(heater, "pool_setpoint_f", state.heaters[i].pool_setpoint_f);
-            cJSON_AddNumberToObject(heater, "spa_setpoint_f",  state.heaters[i].spa_setpoint_f);
+        if (heater_setpoint_valid(&state->heaters[i])) {
+            cJSON_AddNumberToObject(heater, "pool_setpoint",   state->heaters[i].pool_setpoint);
+            cJSON_AddNumberToObject(heater, "spa_setpoint",    state->heaters[i].spa_setpoint);
+            cJSON_AddNumberToObject(heater, "pool_setpoint_f", state->heaters[i].pool_setpoint_f);
+            cJSON_AddNumberToObject(heater, "spa_setpoint_f",  state->heaters[i].spa_setpoint_f);
         }
         cJSON_AddItemToArray(heaters_arr, heater);
     }
     cJSON_AddItemToObject(root, "heaters", heaters_arr);
 
     // Mode
-    if (state.mode_valid) {
-        const char *mode_str = (state.mode == MODE_SPA) ? "Spa" :
-                               (state.mode == MODE_POOL) ? "Pool" : "Unknown";
+    if (state->mode_valid) {
+        const char *mode_str = (state->mode == MODE_SPA) ? "Spa" :
+                               (state->mode == MODE_POOL) ? "Pool" : "Unknown";
         cJSON_AddStringToObject(root, "mode", mode_str);
     } else {
         cJSON_AddNullToObject(root, "mode");
     }
 
     // Touchscreen's "Use separate pool and spa modes" setting (register 0x64)
-    if (state.separate_pool_spa_modes_valid) {
-        cJSON_AddBoolToObject(root, "separate_pool_spa_modes", state.separate_pool_spa_modes);
+    if (state->separate_pool_spa_modes_valid) {
+        cJSON_AddBoolToObject(root, "separate_pool_spa_modes", state->separate_pool_spa_modes);
     } else {
         cJSON_AddNullToObject(root, "separate_pool_spa_modes");
     }
@@ -1100,7 +955,7 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     bool heaters_known = true;
     for (int i = 0; i < MAX_HEATERS; i++) {
         bool known;
-        if (heater_configured(&state, i, &known)) {
+        if (heater_configured(state, i, &known)) {
             heaters_configured++;
         }
         heaters_known = heaters_known && known;
@@ -1115,10 +970,10 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     // any channel configuration has been received
     bool any_channel = false, has_solar = false;
     for (int i = 0; i < MAX_CHANNELS; i++) {
-        if (!state.channels[i].configured) continue;
+        if (!state->channels[i].configured) continue;
         any_channel = true;
-        if (state.channels[i].type == CHANNEL_TYPE_SOLAR ||
-            state.channels[i].type == CHANNEL_TYPE_SOLAR_CONTROLLER) {
+        if (state->channels[i].type == CHANNEL_TYPE_SOLAR ||
+            state->channels[i].type == CHANNEL_TYPE_SOLAR_CONTROLLER) {
             has_solar = true;
         }
     }
@@ -1137,29 +992,36 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     }
 
     // Controller service mode (CMD 0x12 status bitfield, bit 1)
-    if (state.service_mode_valid) {
-        cJSON_AddBoolToObject(root, "service_mode", state.service_mode);
+    if (state->service_mode_valid) {
+        cJSON_AddBoolToObject(root, "service_mode", state->service_mode);
     } else {
         cJSON_AddNullToObject(root, "service_mode");
+    }
+
+    // VX 11S v3 chlorinator Safety Backwash (CMD 0x1C)
+    if (state->backwash_valid) {
+        cJSON_AddBoolToObject(root, "backwash", state->backwash_active);
+    } else {
+        cJSON_AddNullToObject(root, "backwash");
     }
 
     // Channels (excludes heater and light-zone channels — those appear in their own sections)
     cJSON *channels = cJSON_CreateArray();
     for (int i = 0; i < MAX_CHANNELS; i++) {
-        if (!state.channels[i].configured ||
-            state.channels[i].type == CHANNEL_TYPE_HEATER ||
-            state.channels[i].type == CHANNEL_TYPE_SECONDARY_HEATER ||
-            state.channels[i].type == CHANNEL_TYPE_LIGHT_ZONE) {
+        if (!state->channels[i].configured ||
+            state->channels[i].type == CHANNEL_TYPE_HEATER ||
+            state->channels[i].type == CHANNEL_TYPE_SECONDARY_HEATER ||
+            state->channels[i].type == CHANNEL_TYPE_LIGHT_ZONE) {
             continue;
         }
-        const char *type_name  = get_channel_type_name(state.channels[i].type);
-        const char *state_name = channel_state_name(state.channels[i].state);
+        const char *type_name  = get_channel_type_name(state->channels[i].type);
+        const char *state_name = channel_state_name(state->channels[i].state);
         cJSON *ch = cJSON_CreateObject();
-        cJSON_AddNumberToObject(ch, "id",    state.channels[i].id);
-        cJSON_AddStringToObject(ch, "name",  state.channels[i].name[0] ? state.channels[i].name : type_name);
+        cJSON_AddNumberToObject(ch, "id",    state->channels[i].id);
+        cJSON_AddStringToObject(ch, "name",  state->channels[i].name[0] ? state->channels[i].name : type_name);
         cJSON_AddStringToObject(ch, "type",  type_name);
         cJSON_AddStringToObject(ch, "state", state_name);
-        cJSON_AddBoolToObject(ch, "active", state.channels[i].active);
+        cJSON_AddBoolToObject(ch, "active", state->channels[i].active);
         cJSON_AddItemToArray(channels, ch);
     }
     cJSON_AddItemToObject(root, "channels", channels);
@@ -1167,51 +1029,51 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     // Lighting
     cJSON *lighting = cJSON_CreateArray();
     for (int i = 0; i < MAX_LIGHT_ZONES; i++) {
-        if (!state.lighting[i].configured) continue;
-        const char *state_name = off_auto_on_name(state.lighting[i].state);
-        const char *color_name = (state.lighting[i].color < LIGHTING_COLOR_COUNT) ?
-                                 LIGHTING_COLOR_NAMES[state.lighting[i].color] : "Unknown";
+        if (!state->lighting[i].configured) continue;
+        const char *state_name = off_auto_on_name(state->lighting[i].state);
+        const char *color_name = (state->lighting[i].color < LIGHTING_COLOR_COUNT) ?
+                                 LIGHTING_COLOR_NAMES[state->lighting[i].color] : "Unknown";
         cJSON *zone = cJSON_CreateObject();
-        cJSON_AddNumberToObject(zone, "zone", state.lighting[i].zone);
-        if (state.lighting[i].name_valid &&
-            state.lighting[i].name_id < LIGHT_ZONE_NAME_COUNT) {
-            cJSON_AddStringToObject(zone, "name", LIGHT_ZONE_NAME_TABLE[state.lighting[i].name_id]);
+        cJSON_AddNumberToObject(zone, "zone", state->lighting[i].zone);
+        if (state->lighting[i].name_valid &&
+            state->lighting[i].name_id < LIGHT_ZONE_NAME_COUNT) {
+            cJSON_AddStringToObject(zone, "name", LIGHT_ZONE_NAME_TABLE[state->lighting[i].name_id]);
         } else {
             cJSON_AddNullToObject(zone, "name");
         }
-        if (state.lighting[i].multicolor_valid) {
-            cJSON_AddBoolToObject(zone, "multicolor", state.lighting[i].multicolor);
+        if (state->lighting[i].multicolor_valid) {
+            cJSON_AddBoolToObject(zone, "multicolor", state->lighting[i].multicolor);
         } else {
             cJSON_AddNullToObject(zone, "multicolor");
         }
         cJSON_AddStringToObject(zone, "state",  state_name);
         cJSON_AddStringToObject(zone, "color",  color_name);
-        cJSON_AddBoolToObject(zone,   "active", state.lighting[i].active);
+        cJSON_AddBoolToObject(zone,   "active", state->lighting[i].active);
         cJSON_AddItemToArray(lighting, zone);
     }
     cJSON_AddItemToObject(root, "lighting", lighting);
 
     // Multicolor light type (register 0xF0, slot 0x01)
-    if (state.multicolor_light_type_valid) {
+    if (state->multicolor_light_type_valid) {
         char type_buf[16];
         cJSON_AddStringToObject(root, "multicolor_light_type",
-                                multicolor_light_type_name(state.multicolor_light_type, type_buf, sizeof(type_buf)));
+                                multicolor_light_type_name(state->multicolor_light_type, type_buf, sizeof(type_buf)));
     } else {
         cJSON_AddNullToObject(root, "multicolor_light_type");
     }
 
     // Valves
     cJSON *valves = cJSON_CreateArray();
-    for (int i = 0; i < state.num_valve_slots && i < MAX_VALVE_SLOTS; i++) {
-        if (!state.valves[i].configured) continue;
+    for (int i = 0; i < state->num_valve_slots && i < MAX_VALVE_SLOTS; i++) {
+        if (!state->valves[i].configured) continue;
 
         // Look up label from register_labels (reg_id 0xD0 = valve 1, 0xD1 = valve 2, ...)
         uint8_t reg_id = 0xD0 + i;
         const char *label = NULL;
         for (int j = 0; j < MAX_REGISTER_LABELS; j++) {
-            if (state.register_labels[j].valid &&
-                state.register_labels[j].reg_id == reg_id) {
-                label = state.register_labels[j].label;
+            if (state->register_labels[j].valid &&
+                state->register_labels[j].reg_id == reg_id) {
+                label = state->register_labels[j].label;
                 break;
             }
         }
@@ -1221,12 +1083,12 @@ static esp_err_t status_get_handler(httpd_req_t *req)
             label = fallback;
         }
 
-        const char *state_name = off_auto_on_name(state.valves[i].state);
+        const char *state_name = off_auto_on_name(state->valves[i].state);
         cJSON *valve = cJSON_CreateObject();
         cJSON_AddNumberToObject(valve, "id",     i + 1);
         cJSON_AddStringToObject(valve, "name",   label);
         cJSON_AddStringToObject(valve, "state",  state_name);
-        cJSON_AddBoolToObject(valve,   "active", state.valves[i].active);
+        cJSON_AddBoolToObject(valve,   "active", state->valves[i].active);
         cJSON_AddItemToArray(valves, valve);
     }
     cJSON_AddItemToObject(root, "valves", valves);
@@ -1234,7 +1096,7 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     // Favourites
     cJSON *favourites = cJSON_CreateArray();
     for (int i = 0; i < MAX_FAVOURITES; i++) {
-        const favourite_t *fav = &state.favourites[i];
+        const favourite_t *fav = &state->favourites[i];
         if (!fav->enabled_valid || !fav->enabled) continue;
         cJSON *f = cJSON_CreateObject();
         cJSON_AddNumberToObject(f, "index", i);
@@ -1245,60 +1107,60 @@ static esp_err_t status_get_handler(httpd_req_t *req)
 
     // Chlorinator
     cJSON *chlorinator = cJSON_CreateObject();
-    cJSON_AddBoolToObject(chlorinator, "ph_control", state.viron_ph_setpoint_seen && !state.service_mode);
-    cJSON_AddBoolToObject(chlorinator, "orp_control", state.viron_orp_setpoint_seen && !state.service_mode);
-    if (state.ph_setpoint_valid) {
-        cJSON_AddNumberToObject(chlorinator, "ph_setpoint", state.ph_setpoint / 10.0);
+    if (state->ph_setpoint_valid) {
+        cJSON_AddNumberToObject(chlorinator, "ph_setpoint", state->ph_setpoint / (double)CHLOR_PH_SCALE);
     } else {
         cJSON_AddNullToObject(chlorinator, "ph_setpoint");
     }
-    if (state.ph_valid) {
-        cJSON_AddNumberToObject(chlorinator, "ph_reading", state.ph_reading / 10.0);
+    if (state->ph_valid) {
+        cJSON_AddNumberToObject(chlorinator, "ph_reading", state->ph_reading / (double)CHLOR_PH_SCALE);
     } else {
         cJSON_AddNullToObject(chlorinator, "ph_reading");
     }
-    if (state.orp_setpoint_valid) {
-        cJSON_AddNumberToObject(chlorinator, "orp_setpoint", state.orp_setpoint);
+    if (state->orp_setpoint_valid) {
+        cJSON_AddNumberToObject(chlorinator, "orp_setpoint", state->orp_setpoint);
     } else {
         cJSON_AddNullToObject(chlorinator, "orp_setpoint");
     }
-    if (state.orp_valid) {
-        cJSON_AddNumberToObject(chlorinator, "orp_reading", state.orp_reading);
+    if (state->orp_valid) {
+        cJSON_AddNumberToObject(chlorinator, "orp_reading", state->orp_reading);
     } else {
         cJSON_AddNullToObject(chlorinator, "orp_reading");
     }
-    if (state.chlor_output_level_valid) {
-        cJSON_AddNumberToObject(chlorinator, "chlor_output_level", state.chlor_output_level);
+    if (state->chlor_output_level_valid) {
+        cJSON_AddNumberToObject(chlorinator, "chlor_output_level", state->chlor_output_level);
     } else {
         cJSON_AddNullToObject(chlorinator, "chlor_output_level");
     }
     // Chlorinator statistics, under the same keys as the MQTT chlorinator state
     for (int i = 0; i < CHLOR_STAT_COUNT; i++) {
         const char *key = mqtt_chlor_stat_key((chlor_stat_t)i);
-        if (!state.chlor_stats_valid[i]) {
+        if (!state->chlor_stats_valid[i]) {
             cJSON_AddNullToObject(chlorinator, key);
         } else if (chlor_stat_is_ph((chlor_stat_t)i)) {
-            cJSON_AddNumberToObject(chlorinator, key, state.chlor_stats[i] / 10.0);
+            cJSON_AddNumberToObject(chlorinator, key, state->chlor_stats[i] / (double)CHLOR_PH_SCALE);
         } else {
-            cJSON_AddNumberToObject(chlorinator, key, state.chlor_stats[i]);
+            cJSON_AddNumberToObject(chlorinator, key, state->chlor_stats[i]);
         }
     }
+    cJSON_AddBoolToObject(chlorinator,"ph_control",state->viron_ph_setpoint_seen&&!state->service_mode);
+    cJSON_AddBoolToObject(chlorinator,"orp_control",state->viron_orp_setpoint_seen&&!state->service_mode);
     cJSON_AddItemToObject(root, "chlorinator", chlorinator);
 
     // Internet Gateway
     cJSON *gateway = cJSON_CreateObject();
-    if (state.serial_number_valid) {
-        cJSON_AddNumberToObject(gateway, "serial_number", (double)state.serial_number);
+    if (state->serial_number_valid) {
+        cJSON_AddNumberToObject(gateway, "serial_number", (double)state->serial_number);
     } else {
         cJSON_AddNullToObject(gateway, "serial_number");
     }
-    add_fw_version(gateway, "firmware_version", find_seen_device(&state, 0x00, 0xF0));
+    add_fw_version(gateway, "firmware_version", find_seen_device(state, ADDR_INTERNET_GATEWAY));
     static const char *const GATEWAY_IFACE_KEYS[MAX_GATEWAY_IFACES] = {
         [GATEWAY_IFACE_WIRED] = "wired",
         [GATEWAY_IFACE_WIFI]  = "wifi",
     };
     for (int i = 0; i < MAX_GATEWAY_IFACES; i++) {
-        const gateway_iface_t *gw = &state.gateway_ifaces[i];
+        const gateway_iface_t *gw = &state->gateway_ifaces[i];
         if (gw->valid) {
             char ip_str[16];
             snprintf(ip_str, sizeof(ip_str), "%d.%d.%d.%d",
@@ -1314,10 +1176,10 @@ static esp_err_t status_get_handler(httpd_req_t *req)
             cJSON_AddNullToObject(gateway, GATEWAY_IFACE_KEYS[i]);
         }
     }
-    if (state.gateway_comms_status_valid) {
-        cJSON_AddNumberToObject(gateway, "comms_status", state.gateway_comms_status);
+    if (state->gateway_comms_status_valid) {
+        cJSON_AddNumberToObject(gateway, "comms_status", state->gateway_comms_status);
         cJSON_AddStringToObject(gateway, "comms_status_text",
-                                get_gateway_comms_status_text(state.gateway_comms_status));
+                                get_gateway_comms_status_text(state->gateway_comms_status));
     } else {
         cJSON_AddNullToObject(gateway, "comms_status");
         cJSON_AddNullToObject(gateway, "comms_status_text");
@@ -1326,14 +1188,14 @@ static esp_err_t status_get_handler(httpd_req_t *req)
 
     // Touchscreen
     cJSON *touchscreen = cJSON_CreateObject();
-    add_fw_version(touchscreen, "version", find_seen_device(&state, 0x00, 0x50));
-    cJSON_AddNumberToObject(touchscreen, "num_channels", state.num_channels);
+    add_fw_version(touchscreen, "version", find_seen_device(state, ADDR_TOUCHSCREEN));
+    cJSON_AddNumberToObject(touchscreen, "num_channels", state->num_channels);
     cJSON_AddItemToObject(root, "touchscreen", touchscreen);
 
     // Timers (only non-empty entries)
     cJSON *timers = cJSON_CreateArray();
     for (int i = 0; i < MAX_TIMERS; i++) {
-        timer_state_t *t = &state.timers[i];
+        timer_state_t *t = &state->timers[i];
         if (!t->valid) continue;
         if (t->days == 0 && t->start_hour == 0 && t->start_minute == 0 &&
             t->stop_hour == 0 && t->stop_minute == 0) continue;
@@ -1360,13 +1222,13 @@ static esp_err_t status_get_handler(httpd_req_t *req)
 
     // Pump
     cJSON *pump = cJSON_CreateObject();
-    if (state.pump_speed_valid) {
-        cJSON_AddNumberToObject(pump, "speed_rpm", state.pump_speed);
+    if (state->pump_speed_valid) {
+        cJSON_AddNumberToObject(pump, "speed_rpm", state->pump_speed);
     } else {
         cJSON_AddNullToObject(pump, "speed_rpm");
     }
-    if (state.pump_power_watts_valid) {
-        cJSON_AddNumberToObject(pump, "power_watts", state.pump_power_watts);
+    if (state->pump_power_watts_valid) {
+        cJSON_AddNumberToObject(pump, "power_watts", state->pump_power_watts);
     } else {
         cJSON_AddNullToObject(pump, "power_watts");
     }
@@ -1387,12 +1249,12 @@ static esp_err_t status_get_handler(httpd_req_t *req)
 
     // Timestamps
     uint64_t current_tick_ms = (uint64_t)xTaskGetTickCount() * portTICK_PERIOD_MS;
-    cJSON_AddNumberToObject(root, "last_update_ms", (double)state.last_update_ms);
+    cJSON_AddNumberToObject(root, "last_update_ms", (double)state->last_update_ms);
     cJSON_AddNumberToObject(root, "current_ms",     (double)current_tick_ms);
 
     time_t now = time(NULL);
     char time_str[32];
-    if (now < 1000000000) {
+    if (!clock_is_set(now)) {
         snprintf(time_str, sizeof(time_str), "NTP not synced");
     } else {
         struct tm *tm_info = gmtime(&now);
@@ -1400,11 +1262,28 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     }
     cJSON_AddStringToObject(root, "current_time", time_str);
 
+    // Ages are taken in uint32 ms, the width the decoder stamps them in, so
+    // they stay right when the millisecond count wraps
+    uint32_t now_ms = (uint32_t)current_tick_ms;
+
+    // The Touchscreen's clock as last broadcast (CMD 0xFD, sent as each
+    // minute starts), and how long ago, so a client can bring it up to date
+    if (state->controller_time_valid) {
+        cJSON *clock = cJSON_CreateObject();
+        cJSON_AddNumberToObject(clock, "hours",       state->controller_hours);
+        cJSON_AddNumberToObject(clock, "minutes",     state->controller_minutes);
+        cJSON_AddNumberToObject(clock, "day_of_week", state->controller_day_of_week);
+        cJSON_AddNumberToObject(clock, "age_ms",      now_ms - state->controller_time_ms);
+        cJSON_AddItemToObject(root, "controller_clock", clock);
+    }
+
     char age_str[32];
-    if (state.last_update_ms == 0) {
+    if (state->last_update_ms == 0) {
         snprintf(age_str, sizeof(age_str), "Never");
+        cJSON_AddNullToObject(root, "last_update_age_s");
     } else {
-        uint32_t elapsed_sec = (uint32_t)((current_tick_ms - state.last_update_ms) / 1000);
+        uint32_t elapsed_sec = (now_ms - state->last_update_ms) / 1000;
+        cJSON_AddNumberToObject(root, "last_update_age_s", elapsed_sec);
         if (elapsed_sec < 60) {
             snprintf(age_str, sizeof(age_str), "%lus ago", (unsigned long)elapsed_sec);
         } else if (elapsed_sec < 3600) {
@@ -1417,13 +1296,10 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     }
     cJSON_AddStringToObject(root, "time_since_last_update", age_str);
 
-    // Reuse the cached BLE snapshot; no radio traffic from the dashboard.
+    free(state);
     viron_status(root);
-    cJSON *viron = cJSON_GetObjectItemCaseSensitive(root, "viron");
-    if (viron) {
-        cJSON_DeleteItemFromObjectCaseSensitive(viron, "address");
-        cJSON_DeleteItemFromObjectCaseSensitive(viron, "address_type");
-    }
+    cJSON *v=cJSON_GetObjectItemCaseSensitive(root,"viron");
+    if(v){cJSON_DeleteItemFromObjectCaseSensitive(v,"address");cJSON_DeleteItemFromObjectCaseSensitive(v,"address_type");}
 
     char *json_resp = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -1451,33 +1327,11 @@ static const char STATUS_VIEW_PAGE[] =
     "</div></div>"
     "<p id='time-info' class='lead' hidden></p>"
     "<div id='status-error' role='alert' data-variant='danger' hidden></div>"
-    "<pre class='json'><code id='status-content'>Loading status...</code></pre>"
-    "<script>"
-    "bindJsonDownload('dl-json','pool-controller-status');"
-    "fetch('/status').then(r=>r.json()).then(data=>{"
-    "document.getElementById('status-content').textContent=JSON.stringify(data,null,2);"
-    "let localTime='NTP not synced';"
-    "if(data.current_time&&data.current_time!=='NTP not synced'){"
-    "localTime=fmtDateTime(new Date(data.current_time.replace(' UTC','Z').replace(' ','T')));}"
-    "const ti=document.getElementById('time-info');"
-    "ti.textContent='Device time '+localTime+' \u00b7 last bus update '+data.time_since_last_update;"
-    "ti.hidden=false;"
-    "}).catch(e=>{"
-    "showAlert(document.getElementById('status-error'),'Error loading status: '+e,'danger');"
-    "document.getElementById('status-content').textContent='';"
-    "});"
-    "document.getElementById('copy-btn').addEventListener('click',function(){"
-    // navigator.clipboard needs a secure context, which a plain-http
-    // device page isn't, so copy through a selection instead.
-    "const sel=getSelection(),rg=document.createRange();"
-    "rg.selectNodeContents(document.getElementById('status-content'));"
-    "sel.removeAllRanges();sel.addRange(rg);const ok=document.execCommand('copy');sel.removeAllRanges();"
-    "const b=this.querySelector('span');b.textContent=ok?'Copied':'Copy failed';setTimeout(()=>{b.textContent='Copy';},1500);});"
-    "</script>";
+    "<pre class='json'><code id='status-content'>Loading status...</code></pre>";
 
 static esp_err_t status_view_get_handler(httpd_req_t *req)
 {
-    return send_static_page(req, "Status JSON", PAGE_STATUS, STATUS_VIEW_PAGE);
+    return send_static_page(req, "Status JSON", PAGE_STATUS, STATUS_VIEW_PAGE, "status", NULL);
 }
 
 // ======================================================
@@ -1538,29 +1392,13 @@ static esp_err_t mqtt_config_get_handler(httpd_req_t *req)
     const char *html_end =
         "<button type='submit'>Save</button>"
         "<div id='status' role='alert' hidden class='mt-4'></div>"
-        "</form>"
-        "<script>"
-        "document.getElementById('mqttForm').addEventListener('submit',function(e){"
-        "e.preventDefault();"
-        "if(!confirmRestart('Save the MQTT settings?'))return;"
-        "const data={enabled:document.getElementById('enabled').checked,"
-        "broker:document.getElementById('broker').value,"
-        "port:parseInt(document.getElementById('port').value)||1883,"
-        "username:document.getElementById('username').value,"
-        "password:document.getElementById('password').value};"
-        "fetch('/mqtt_config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})"
-        ".then(r=>r.json()).then(d=>{"
-        "const s=document.getElementById('status');"
-        "if(d.success)restartReload(s,'Saved.');else showAlert(s,d.message,'danger');"
-        "}).catch(()=>{"
-        "showAlert(document.getElementById('status'),'Failed to save configuration','danger');});"
-        "});"
-        "</script>";
+        "</form>";
 
     send_page_start(req, "MQTT", PAGE_MQTT);
     send_str(req, html_start);
     send_str(req, html_fields);
     send_str(req, html_end);
+    send_page_script(req, "mqtt", NULL);
     send_page_end(req);
     free(html_fields);
 
@@ -1569,10 +1407,6 @@ static esp_err_t mqtt_config_get_handler(httpd_req_t *req)
 
 static esp_err_t mqtt_config_post_handler(httpd_req_t *req)
 {
-    if (!web_origin_request_allowed(req)) {
-        httpd_resp_set_status(req, "403 Forbidden");
-        return httpd_resp_sendstr(req, "Cross-site request rejected");
-    }
     char content[HTTP_MQTT_CONFIG_BUFFER_SIZE];
     int ret = httpd_req_recv(req, content, sizeof(content) - 1);
     if (ret <= 0) {
@@ -1674,74 +1508,6 @@ static const char FIRMWARE_PAGE_GITHUB[] =
     "<button type='button' id='ghInstall' hidden>Install</button>"
     "<button type='button' id='ghCheck' class='outline'>Check now</button>"
     "</div>"
-    "<script>"
-    "(function(){"
-    "const s=document.getElementById('ghStatus');"
-    "const p=document.getElementById('ghProgress');"
-    "const vs=document.getElementById('ghVersion');"
-    "const bC=document.getElementById('ghCheck');"
-    "const bI=document.getElementById('ghInstall');"
-    "let polling=false;let last='';let rebooting=false;"
-    // Populate the version dropdown (newest first) only when the list
-    // changes, so an in-progress user selection isn't reset by polling.
-    // "(latest)" marks the release offered as the update, which skips
-    // release candidates (unless one is installed), so it need not be the
-    // first entry.
-    "function fill(list,pre,latest){"
-    "const sig=(list||[]).join(',')+'|'+latest;"
-    "if(vs.dataset.sig===sig)return;"
-    "vs.dataset.sig=sig;vs.innerHTML='';"
-    "(list||[]).forEach(function(v,i){"
-    "const o=document.createElement('option');"
-    "const t=[];if(v===latest)t.push('latest');if(pre&&pre[i])t.push('pre-release');"
-    "o.value=v;o.textContent=v+(t.length?' ('+t.join(', ')+')':'');"
-    "if(v===latest)o.selected=true;vs.appendChild(o);});}"
-    "function render(d){"
-    "if(d.state==='downloading'){"
-    "p.hidden=false;p.value=d.progress||0;"
-    "showAlert(s,'Downloading update '+(d.progress||0)+'%… do not power off.');"
-    "vs.hidden=bC.hidden=bI.hidden=true;return;}"
-    "if(d.state==='success'){p.hidden=false;p.value=100;"
-    "vs.hidden=bC.hidden=bI.hidden=true;"
-    "if(!rebooting){rebooting=true;restartReload(s,'Update installed.');}return;}"
-    "p.hidden=true;"
-    // Hidden while a check runs, so a second click can't start a second poll loop.
-    "bC.hidden=d.state==='checking';"
-    "const have=!!(d.versions&&d.versions.length);"
-    "if(have)fill(d.versions,d.prerelease,d.latest);"
-    "vs.hidden=bI.hidden=!have;"
-    "if(d.state==='checking'){showAlert(s,'Checking for the latest release…');}"
-    "else if(d.state==='error'&&d.error){showAlert(s,'Error: '+d.error,'danger');}"
-    "else if(d.update_available){"
-    "showAlert(s,'Update available: '+d.latest+' (installed '+d.installed+'). ','warning');"
-    "if(d.release_url){const a=document.createElement('a');a.href=d.release_url;a.target='_blank';"
-    "a.textContent='Release notes';s.appendChild(a);}}"
-    "else if(d.checked){showAlert(s,'Up to date ('+d.installed+'). You can reinstall or roll back below.','success');}"
-    "else{showAlert(s,'Latest release not yet checked.');}}"
-    // q='?refresh=1' asks the device to start a check; the reply then reads
-    // 'checking' and polling carries on until the result arrives.
-    "function poll(q){fetch('/update/check'+(q||'')).then(r=>r.json()).then(function(d){"
-    "last=d.state;render(d);"
-    "if(d.state==='downloading'||d.state==='checking'){polling=true;setTimeout(function(){poll();},2000);}"
-    "else{polling=false;}"
-    // A failed poll right after a download means the device rebooted
-    // before we saw the 'success' state — treat it as success.
-    "}).catch(function(){polling=false;"
-    "if(last==='downloading')render({state:'success'});"
-    "else if(q){showAlert(s,'Check failed.','danger');}});}"
-    "bC.addEventListener('click',function(){"
-    "if(polling)return;polling=true;"
-    "showAlert(s,'Checking for the latest release…');"
-    "poll('?refresh=1');});"
-    "bI.addEventListener('click',function(){"
-    "const v=vs.value;if(!v)return;"
-    "if(!confirmRestart('Download and install firmware '+v+' from GitHub?'))return;"
-    "fetch('/update/github?version='+encodeURIComponent(v),{method:'POST'}).then(r=>r.json()).then(function(d){"
-    "if(d.success){if(!polling)poll();}"
-    "else{showAlert(s,'Error: '+(d.message||'could not start'),'danger');}});});"
-    "poll();"
-    "})();"
-    "</script>"
     "<hr>";
 
 static const char FIRMWARE_AUTO_CHECK_DESC[] =
@@ -1765,57 +1531,7 @@ static const char FIRMWARE_PAGE_TAIL[] =
     "</section>"
     "<p class='small muted'><i class='i i-alert' aria-hidden='true'></i> "
     "Installing an update restarts the device. Keep it powered until this page reloads.</p>"
-    "</div>"
-    "<script>"
-    "(function(){"
-    "const input=document.getElementById('firmware');"
-    "const dz=document.getElementById('dropzone');"
-    "input.addEventListener('change',function(){"
-    "document.getElementById('dropText').textContent=input.files[0]?input.files[0].name:"
-    "'Drop a firmware .bin here or choose a file';});"
-    "['dragenter','dragover'].forEach(t=>dz.addEventListener(t,()=>dz.classList.add('over')));"
-    "['dragleave','drop'].forEach(t=>dz.addEventListener(t,()=>dz.classList.remove('over')));"
-    "})();"
-    "document.getElementById('updateForm').addEventListener('submit',function(e){"
-    "e.preventDefault();"
-    "const file=document.getElementById('firmware').files[0];"
-    "if(!file){alert('Please select a file');return;}"
-    "if(!confirmRestart('Install '+file.name+'?'))return;"
-    "const status=document.getElementById('status');"
-    "const progressBar=document.getElementById('progressBar');"
-    "const progressText=document.getElementById('progressText');"
-    "showAlert(status,'Uploading firmware ('+Math.round(file.size/1024)+'KB)...');"
-    "progressBar.value=0;"
-    "progressBar.hidden=false;"
-    "progressText.hidden=false;"
-    "const xhr=new XMLHttpRequest();"
-    "xhr.upload.addEventListener('progress',function(e){"
-    "if(e.lengthComputable){"
-    "const percent=Math.round((e.loaded/e.total)*100);"
-    "progressBar.value=percent;"
-    "progressText.textContent=percent+'% ('+Math.round(e.loaded/1024)+'KB / '+Math.round(e.total/1024)+'KB)';"
-    "}});"
-    "xhr.addEventListener('load',function(){"
-    "if(xhr.status===200){"
-    "const resp=JSON.parse(xhr.responseText);"
-    "if(resp.success){"
-    "progressBar.hidden=true;progressText.hidden=true;"
-    "restartReload(status,'Update installed.');"
-    "}else{"
-    "showAlert(status,'Error: '+resp.message,'danger');"
-    "}}else{"
-    "showAlert(status,'Upload failed (HTTP '+xhr.status+')','danger');"
-    "}});"
-    "xhr.addEventListener('error',function(){"
-    "showAlert(status,'Network error during upload','danger');});"
-    "xhr.addEventListener('timeout',function(){"
-    "showAlert(status,'Upload timeout - try again','danger');});"
-    "xhr.open('POST','/update',true);"
-    "xhr.timeout=120000;"
-    "xhr.setRequestHeader('Content-Type','application/octet-stream');"
-    "xhr.send(file);"
-    "});"
-    "</script>";
+    "</div>";
 
 static esp_err_t update_get_handler(httpd_req_t *req)
 {
@@ -1835,16 +1551,13 @@ static esp_err_t update_get_handler(httpd_req_t *req)
                          "Check for new releases automatically",
                          firmware_update_get_auto_check(), FIRMWARE_AUTO_CHECK_DESC);
     send_str(req, FIRMWARE_PAGE_TAIL);
+    send_page_script(req, "firmware", NULL);
     send_page_end(req);
     return ESP_OK;
 }
 
 static esp_err_t update_post_handler(httpd_req_t *req)
 {
-    if (!web_origin_request_allowed(req)) {
-        httpd_resp_set_status(req, "403 Forbidden");
-        return httpd_resp_sendstr(req, "Cross-site request rejected");
-    }
     esp_ota_handle_t ota_handle = 0;
     const esp_partition_t *update_partition = NULL;
     const esp_partition_t *configured = esp_ota_get_boot_partition();
@@ -2042,10 +1755,6 @@ static esp_err_t update_check_handler(httpd_req_t *req)
 // be one of the recent releases reported by /update/check.
 static esp_err_t update_github_post_handler(httpd_req_t *req)
 {
-    if (!web_origin_request_allowed(req)) {
-        httpd_resp_set_status(req, "403 Forbidden");
-        return httpd_resp_sendstr(req, "Cross-site request rejected");
-    }
     char version[FW_UPDATE_VERSION_LEN] = {0};
     char query[96];
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
@@ -2087,10 +1796,6 @@ static esp_err_t toggle_post(httpd_req_t *req, void (*set)(bool), bool (*get)(vo
 // POST /update/auto_check?enabled=0|1 — turn the 12-hourly release check on or off.
 static esp_err_t update_auto_check_post_handler(httpd_req_t *req)
 {
-    if (!web_origin_request_allowed(req)) {
-        httpd_resp_set_status(req, "403 Forbidden");
-        return httpd_resp_sendstr(req, "Cross-site request rejected");
-    }
     return toggle_post(req, firmware_update_set_auto_check, firmware_update_get_auto_check);
 }
 
@@ -2108,20 +1813,26 @@ static void set_usage_report(bool enabled)
 // POST /usage_report?enabled=0|1 — turn anonymous usage reporting on or off.
 static esp_err_t usage_report_post_handler(httpd_req_t *req)
 {
-    if (!web_origin_request_allowed(req)) {
-        httpd_resp_set_status(req, "403 Forbidden");
-        return httpd_resp_sendstr(req, "Cross-site request rejected");
-    }
     return toggle_post(req, set_usage_report, usage_report_get_enabled);
+}
+
+// The mDNS advert follows the server, so the bridge is only discoverable
+// while it accepts connections.
+static void set_tcp_bridge(bool enabled)
+{
+    tcp_bridge_set_enabled(enabled);
+    wifi_mdns_set_bridge_advertised(enabled);
+}
+
+// POST /tcp_bridge?enabled=0|1 — turn the TCP bridge server on or off.
+static esp_err_t tcp_bridge_post_handler(httpd_req_t *req)
+{
+    return toggle_post(req, set_tcp_bridge, tcp_bridge_get_enabled);
 }
 
 // POST /reboot — restart the device.
 static esp_err_t reboot_post_handler(httpd_req_t *req)
 {
-    if (!web_origin_request_allowed(req)) {
-        httpd_resp_set_status(req, "403 Forbidden");
-        return httpd_resp_sendstr(req, "Cross-site request rejected");
-    }
     ESP_LOGI(TAG, "Reboot requested via web UI");
 
     send_json(req, "{\"success\":true,\"message\":\"Restarting\"}");
@@ -2137,10 +1848,6 @@ static esp_err_t reboot_post_handler(httpd_req_t *req)
 // entity_id scheme. The device is unreachable from here on, same as /reboot.
 static esp_err_t ha_reset_post_handler(httpd_req_t *req)
 {
-    if (!web_origin_request_allowed(req)) {
-        httpd_resp_set_status(req, "403 Forbidden");
-        return httpd_resp_sendstr(req, "Cross-site request rejected");
-    }
     ESP_LOGI(TAG, "Home Assistant entity reset requested via web UI");
 
     if (!mqtt_discovery_reset_start()) {
@@ -2156,36 +1863,39 @@ static esp_err_t ha_reset_post_handler(httpd_req_t *req)
 // Unknown Messages Handlers
 // ======================================================
 
-// Stream one JSON entry at a time, using a bounded snapshot so a slow
-// HTTP client never holds the bus decoder's unknown-buffer mutex.
 static esp_err_t unknown_msgs_json_handler(httpd_req_t *req)
 {
-    unknown_entry_t *snap = malloc(UNKNOWN_BUFFER_CAPACITY * sizeof(*snap));
-    if (!snap) {
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM (unknown snapshot)");
-        return ESP_FAIL;
-    }
     locked_unknown_buffer_t locked = unknown_buffer_lock_for_read();
-    if (!locked.entries) {
-        free(snap);
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
-                            "Couldn't acquire unknown buffer lock, try again");
+    const int count = locked.count;
+    const unknown_entry_t *snap = locked.entries;
+    if (snap == NULL) {
+        httpd_resp_send_err(
+            req, HTTPD_500_INTERNAL_SERVER_ERROR, "Couldn't acquire unknown buffer lock, try again"
+        );
         return ESP_FAIL;
     }
-    const int count = locked.count;
-    memcpy(snap, locked.entries, (size_t)count * sizeof(*snap));
-    unknown_buffer_unlock_after_read();
 
-    char prefix[48];
-    snprintf(prefix, sizeof(prefix), "{\"count\":%d,\"entries\":[", count);
-    httpd_resp_set_type(req, "application/json; charset=UTF-8");
-    esp_err_t err = httpd_resp_send_chunk(req, prefix, HTTPD_RESP_USE_STRLEN);
-    char hex_buf[UNKNOWN_BUFFER_MAX_RAW_BYTES * 3 + 1];
-    for (int i = 0; err == ESP_OK && i < count; i++) {
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        unknown_buffer_unlock_after_read();
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
+        return ESP_FAIL;
+    }
+    cJSON_AddNumberToObject(root, "count", count);
+    cJSON *arr = cJSON_CreateArray();
+    if (!arr) {
+        unknown_buffer_unlock_after_read();
+        cJSON_Delete(root);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
+        return ESP_FAIL;
+    }
+
+    char hex_buf[UNKNOWN_BUFFER_MAX_RAW_BYTES * FRAMING_HEX_CHARS_PER_BYTE + 1];
+    for (int i = 0; i < count; i++) {
         const unknown_entry_t *e = &snap[i];
         cJSON *obj = cJSON_CreateObject();
-        if (!obj) { err = ESP_ERR_NO_MEM; break; }
-        bool ok = true;
+        if (!obj) continue;
+
         // Decode address/command fields from the raw frame
         // Frame layout: [START=0][SRC=1-2][DST=3-4][FRAME_TYPE=5-6][CMD=7][LEN=8][HDR_CHK=9][DATA=10...]
         char addr_str[8];
@@ -2197,77 +1907,67 @@ static esp_err_t unknown_msgs_json_handler(httpd_req_t *req)
         uint8_t cmd    = (e->raw_len > 7) ? e->raw[7] : 0;
 
         snprintf(addr_str, sizeof(addr_str), "0x%02X%02X", src_hi, src_lo);
-        ok = (cJSON_AddStringToObject(obj, "src", addr_str) != NULL) && ok;
-        ok = (cJSON_AddStringToObject(obj, "src_name",
-            get_device_name(src_hi, src_lo, name_buf, sizeof(name_buf))) != NULL) && ok;
+        cJSON_AddStringToObject(obj, "src", addr_str);
+        cJSON_AddStringToObject(obj, "src_name",
+            get_device_name(src_hi, src_lo, name_buf, sizeof(name_buf)));
 
         snprintf(addr_str, sizeof(addr_str), "0x%02X%02X", dst_hi, dst_lo);
-        ok = (cJSON_AddStringToObject(obj, "dst", addr_str) != NULL) && ok;
-        ok = (cJSON_AddStringToObject(obj, "dst_name",
-            get_device_name(dst_hi, dst_lo, name_buf, sizeof(name_buf))) != NULL) && ok;
+        cJSON_AddStringToObject(obj, "dst", addr_str);
+        cJSON_AddStringToObject(obj, "dst_name",
+            get_device_name(dst_hi, dst_lo, name_buf, sizeof(name_buf)));
 
         char cmd_str[7];
         snprintf(cmd_str, sizeof(cmd_str), "0x%02X", cmd);
-        ok = (cJSON_AddStringToObject(obj, "cmd", cmd_str) != NULL) && ok;
+        cJSON_AddStringToObject(obj, "cmd", cmd_str);
 
-        // Payload bytes (raw[10] to raw[raw_len-3]) as space-separated hex
-        // Cap at what was actually stored — raw[] only holds the first UNKNOWN_BUFFER_MAX_RAW_BYTES bytes.
-        int payload_start = 10;
-        int stored_len    = ((int)e->raw_len < UNKNOWN_BUFFER_MAX_RAW_BYTES) ? (int)e->raw_len : UNKNOWN_BUFFER_MAX_RAW_BYTES;
-        int payload_end   = ((int)e->raw_len - 2 < stored_len) ? (int)e->raw_len - 2 : stored_len;
-        int payload_len   = (payload_end > payload_start) ? (payload_end - payload_start) : 0;
-        if (payload_len > 0) {
-            int pos = 0;
-            for (int j = 0; j < payload_len; j++) {
-                pos += snprintf(hex_buf + pos, sizeof(hex_buf) - pos, "%02X ", e->raw[payload_start + j]);
-            }
-            if (pos > 0) hex_buf[pos - 1] = '\0';
-            ok = (cJSON_AddStringToObject(obj, "payload", hex_buf) != NULL) && ok;
+        // The stored bytes as hex, secret values masked: raw[] holds only the
+        // first UNKNOWN_BUFFER_MAX_RAW_BYTES bytes of the frame. Every byte takes
+        // the same width, so the payload (raw[10] to raw[raw_len-3]) is a slice
+        // of it.
+        int stored_len  = MIN((int)e->raw_len, UNKNOWN_BUFFER_MAX_RAW_BYTES);
+        int hex_len     = framing_format_hex_prefix(e->raw, e->raw_len, stored_len,
+                                                    hex_buf, sizeof(hex_buf));
+        int payload_end = MIN((int)e->raw_len - 2, stored_len);
+        if (hex_len > 0) hex_buf[hex_len - 1] = '\0';
+        cJSON_AddStringToObject(obj, "raw", hex_buf);
+
+        if (payload_end > FRAMING_PAYLOAD_OFFSET &&
+            payload_end * FRAMING_HEX_CHARS_PER_BYTE <= hex_len) {
+            hex_buf[payload_end * FRAMING_HEX_CHARS_PER_BYTE - 1] = '\0';
+            cJSON_AddStringToObject(obj, "payload",
+                                    hex_buf + FRAMING_PAYLOAD_OFFSET * FRAMING_HEX_CHARS_PER_BYTE);
         } else {
-            ok = (cJSON_AddStringToObject(obj, "payload", "") != NULL) && ok;
+            cJSON_AddStringToObject(obj, "payload", "");
         }
 
-        // Raw frame bytes (capped at UNKNOWN_BUFFER_MAX_RAW_BYTES) as space-separated hex
-        {
-            int pos = 0;
-            for (int j = 0; j < stored_len; j++) {
-                pos += snprintf(hex_buf + pos, sizeof(hex_buf) - pos, "%02X ", e->raw[j]);
-            }
-            if (pos > 0) hex_buf[pos - 1] = '\0';
-            ok = (cJSON_AddStringToObject(obj, "raw", hex_buf) != NULL) && ok;
-        }
+        cJSON_AddBoolToObject(obj,   "is_error",   e->is_error);
+        char reason_buf[24];
+        cJSON_AddStringToObject(obj, "reason",     unknown_entry_reason(e, reason_buf, sizeof(reason_buf)));
+        cJSON_AddNumberToObject(obj, "raw_len",    (double)e->raw_len);
+        cJSON_AddNumberToObject(obj, "hits",       (double)e->hit_count);
+        cJSON_AddNumberToObject(obj, "first_seen", (double)e->first_seen);
+        cJSON_AddNumberToObject(obj, "last_seen",  (double)e->last_seen);
 
-        ok = (cJSON_AddBoolToObject(obj,   "is_error",   e->is_error) != NULL) && ok;
-        ok = (cJSON_AddStringToObject(obj, "reason",     unknown_reason_str(e->reason)) != NULL) && ok;
-        ok = (cJSON_AddNumberToObject(obj, "raw_len",    (double)e->raw_len) != NULL) && ok;
-        ok = (cJSON_AddNumberToObject(obj, "hits",       (double)e->hit_count) != NULL) && ok;
-        ok = (cJSON_AddNumberToObject(obj, "first_seen", (double)e->first_seen) != NULL) && ok;
-        ok = (cJSON_AddNumberToObject(obj, "last_seen",  (double)e->last_seen) != NULL) && ok;
-
-        char *json = ok ? cJSON_PrintUnformatted(obj) : NULL;
-        cJSON_Delete(obj);
-        if (!json) { err = ESP_ERR_NO_MEM; break; }
-        if (i > 0) err = httpd_resp_send_chunk(req, ",", 1);
-        if (err == ESP_OK) err = httpd_resp_send_chunk(req, json, HTTPD_RESP_USE_STRLEN);
-        cJSON_free(json);
+        cJSON_AddItemToArray(arr, obj);
     }
-    free(snap);
-    if (err == ESP_OK) err = httpd_resp_send_chunk(req, "]}", 2);
-    if (err == ESP_OK) return httpd_resp_send_chunk(req, NULL, 0);
 
-    // Headers may already be sent; do not append an error page to JSON.
-    // Returning failure closes the session instead of claiming success with
-    // a partial list. All allocations and the buffer lock are released.
-    ESP_LOGW(TAG, "Unknown messages stream failed: %s", esp_err_to_name(err));
-    return ESP_FAIL;
+    unknown_buffer_unlock_after_read();
+    cJSON_AddItemToObject(root, "entries", arr);
+
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!json) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "JSON error");
+        return ESP_FAIL;
+    }
+
+    send_json(req, json);
+    free(json);
+    return ESP_OK;
 }
 
 static esp_err_t unknown_msgs_clear_handler(httpd_req_t *req)
 {
-    if (!web_origin_request_allowed(req)) {
-        httpd_resp_set_status(req, "403 Forbidden");
-        return httpd_resp_sendstr(req, "Cross-site request rejected");
-    }
     char buf[32];
     int remaining = req->content_len;
     while (remaining > 0) {
@@ -2296,62 +1996,12 @@ static const char UNKNOWN_MSGS_PAGE[] =
     "<table><colgroup><col style='width:26%'><col style='width:8%'><col><col style='width:8%'><col style='width:22%'></colgroup>"
     "<thead><tr><th>From &rarr; to</th><th>CMD</th><th>Payload</th><th class='num'>Hits</th><th>Last seen</th></tr></thead>"
     "<tbody id='unk-tbody'></tbody></table>"
-    "</div>"
-    "<script>"
-    "bindJsonDownload('dl-json','pool-controller-unknown-msgs');"
-    "function fmtTime(ts){return ts>0?fmtDateTime(new Date(ts*1000)):'Unknown';}"
-    "function mkEl(tag,txt,cls){"
-    "const el=document.createElement(tag);"
-    "if(txt!==undefined)el.textContent=txt;"
-    "if(cls)el.className=cls;"
-    "return el;}"
-    "function load(){"
-    "fetch('/unknown_msgs').then(r=>r.json()).then(data=>{"
-    "const count=data.count||0;"
-    "document.getElementById('unk-count').textContent="
-    "count+' unique frame'+(count!==1?'s':'')+'. ';"
-    "const empty=document.getElementById('unk-empty');"
-    "const tbl=document.getElementById('unk-table');"
-    "const tbody=document.getElementById('unk-tbody');"
-    "tbody.innerHTML='';"
-    "empty.hidden=count!==0;tbl.hidden=count===0;"
-    "const entries=[...(data.entries||[])];"
-    "entries.sort((a,b)=>b.last_seen-a.last_seen);"
-    "entries.forEach(e=>{"
-    "const tr=mkEl('tr',undefined,'row-toggle'+(e.is_error?' err':''));"
-    // From -> to: source name (+ reason tag) over both addresses
-    "const who=mkEl('td');"
-    "who.appendChild(document.createTextNode((e.src_name||e.src)+' \\u2192 '+(e.dst_name||e.dst)));"
-    "if(e.reason!=='unhandled')who.appendChild(mkEl('span',e.reason,'tag'+(e.is_error?' err':'')));"
-    "who.appendChild(mkEl('div',e.src+' \\u2192 '+e.dst,'mono muted'));"
-    "tr.appendChild(who);"
-    "tr.appendChild(mkEl('td',e.cmd,'mono'));"
-    "tr.appendChild(mkEl('td',e.payload||'(empty)','mono'));"
-    "tr.appendChild(mkEl('td',String(e.hits),'num'));"
-    "tr.appendChild(mkEl('td',fmtTime(e.last_seen),'small muted'));"
-    // Detail row: the full raw frame and first-seen time, shown on click
-    "const det=mkEl('tr',undefined,'detail');det.hidden=true;"
-    "const dtd=mkEl('td');dtd.colSpan=5;"
-    "dtd.appendChild(document.createTextNode('Raw frame: '));"
-    "dtd.appendChild(mkEl('code',e.raw||'(empty)'));"
-    "if(e.raw_len>" STR(UNKNOWN_BUFFER_MAX_RAW_BYTES) ")"
-    "dtd.appendChild(document.createTextNode(' (first " STR(UNKNOWN_BUFFER_MAX_RAW_BYTES) " bytes of '+e.raw_len+')'));"
-    "dtd.appendChild(mkEl('div','First seen '+fmtTime(e.first_seen),'muted mt-2'));"
-    "det.appendChild(dtd);"
-    "tr.addEventListener('click',()=>{det.hidden=!det.hidden;});"
-    "tbody.appendChild(tr);tbody.appendChild(det);});"
-    "}).catch(err=>{"
-    "showAlert(document.getElementById('unk-error'),'Error loading data: '+err,'danger');});}"
-    "load();"
-    "document.getElementById('clear-btn').addEventListener('click',function(){"
-    "if(!confirm('Clear all unknown message records?'))return;"
-    "fetch('/unknown_msgs/clear',{method:'POST'}).then(()=>load()).catch(err=>{"
-    "showAlert(document.getElementById('unk-error'),'Clear failed: '+err,'danger');});});"
-    "</script>";
+    "</div>";
 
 static esp_err_t unknown_msgs_view_handler(httpd_req_t *req)
 {
-    return send_static_page(req, "Unknown messages", PAGE_UNKNOWN, UNKNOWN_MSGS_PAGE);
+    return send_static_page(req, "Unknown messages", PAGE_UNKNOWN, UNKNOWN_MSGS_PAGE, "unknown_msgs",
+                            " data-raw-max-bytes='" STR(UNKNOWN_BUFFER_MAX_RAW_BYTES) "'");
 }
 
 // ======================================================
@@ -2372,7 +2022,8 @@ static esp_err_t log_view_handler(httpd_req_t *req)
         "</div></div>"
         "<p class='lead'>Live firmware log, including an <code>RX MSG</code> line for every bus frame. "
         "The capture is kept in this page only, and is lost on reload. Download it to attach to a bug report. "
-        "Hex frames entered below the log are sent to the bus as-is.</p>"
+        "Hex frames entered below the log are sent to the bus as-is. For <code>nc</code> or scripts, "
+        "turn on the TCP bridge on the <a href='/device'>Device</a> page.</p>"
         "<div class='toolbar'>"
         "<input id='filter' type='search' placeholder='Filter, e.g. RX MSG'>"
         "<small class='muted'><span id='log-dot' class='dot' style='display:inline-block;margin-right:0.4rem'></span>"
@@ -2386,148 +2037,100 @@ static esp_err_t log_view_handler(httpd_req_t *req)
         "<input id='tx-hex' type='text' class='mono' autocomplete='off' spellcheck='false' "
         "placeholder='Send hex to bus, e.g. 02 00 50 FF FF 03'>"
         "<button id='tx-btn' type='submit' class='outline' disabled>Send</button>"
-        "</form>"
-        "<script>"
-        "const CAP=" STR(WEB_LOG_BROWSER_MAX_LINES) ",SHOW=" STR(WEB_LOG_DISPLAY_MAX_LINES) ";"
-        "const lines=[];let bytes=0,trimmed=0,partial='',paused=false,filter='',ws=null,everOpen=false,state='Connecting…';"
-        "let captureStart=new Date(),gaps=0,reconnects=0;"
-        "const logEl=document.getElementById('log'),statEl=document.getElementById('log-status');"
-        "function matches(l){return !filter||l.toLowerCase().includes(filter);}"
-        "function fmtSize(b){return b<1024?b+' B':b<1048576?(b/1024).toFixed(1)+' KB':(b/1048576).toFixed(1)+' MB';}"
-        "function status(){"
-        "let s=state+' · '+lines.length+' lines · '+fmtSize(bytes);"
-        "if(trimmed)s+=' · '+trimmed+' oldest lines discarded (page keeps '+CAP+')';"
-        "if(paused)s+=' · paused';"
-        "statEl.textContent=s;}"
-        "function lineEl(l){"
-        "const s=document.createElement('span'),m=/^([EWIDV]) \\(/.exec(l);"
-        "if(m)s.className='l'+m[1];else if(l.startsWith('--- '))s.className='lM';"
-        "s.textContent=l+'\\n';return s;}"
-        "function render(){"
-        "const out=[];"
-        "for(let i=lines.length-1;i>=0&&out.length<SHOW;i--){if(matches(lines[i]))out.push(lines[i]);}"
-        "const f=document.createDocumentFragment();"
-        "for(let i=out.length-1;i>=0;i--)f.appendChild(lineEl(out[i]));"
-        "logEl.replaceChildren(f);"
-        "logEl.scrollTop=logEl.scrollHeight;}"
-        "function add(newLines){"
-        "for(const l of newLines){lines.push(l);bytes+=l.length+1;"
-        "if(/^--- \\d+ lines dropped ---$/.test(l))gaps++;else if(l==='--- reconnected ---')reconnects++;}"
-        "if(lines.length>CAP+1000){const n=lines.length-CAP;"
-        "for(let i=0;i<n;i++)bytes-=lines[i].length+1;lines.splice(0,n);trimmed+=n;}"
-        "if(!paused){"
-        "const show=newLines.filter(matches);"
-        "if(show.length){"
-        "const atEnd=logEl.scrollHeight-logEl.scrollTop-logEl.clientHeight<40;"
-        "const f=document.createDocumentFragment();"
-        "for(const l of show)f.appendChild(lineEl(l));"
-        "logEl.appendChild(f);"
-        // Keep the rendered view bounded; when the user has scrolled up, shift
-        // scrollTop by the height removed so the text they're reading stays put
-        "if(logEl.childNodes.length>SHOW){const h=logEl.scrollHeight;"
-        "while(logEl.childNodes.length>SHOW)logEl.firstChild.remove();"
-        "if(!atEnd)logEl.scrollTop-=h-logEl.scrollHeight;}"
-        "if(atEnd)logEl.scrollTop=logEl.scrollHeight;}}"
-        "status();}"
-        "function connect(){"
-        "ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws/log');"
-        "ws.onopen=()=>{if(everOpen)add(['--- reconnected ---']);everOpen=true;state='Live';txBtn.disabled=false;"
-        "document.getElementById('log-dot').className='dot ok';status();};"
-        "ws.onmessage=e=>{const parts=(partial+e.data).split('\\n');partial=parts.pop();"
-        "add(parts.map(l=>l.replace(/\\r$/,'')));};"
-        "ws.onclose=()=>{state='Disconnected, retrying…';txBtn.disabled=true;"
-        "document.getElementById('log-dot').className='dot bad';status();ws=null;setTimeout(connect,2000);};"
-        "ws.onerror=()=>{try{ws.close();}catch(_){}};}"
-        "setInterval(()=>{if(ws&&ws.readyState===1)ws.send('k');}," STR(WEB_LOG_KEEPALIVE_MS) ");"
-        // The device logs the send (and any parse/collision error); the frame's
-        // echo then comes back decoded as an RX MSG line. The text is left in
-        // the box so the same frame can be resent.
-        "const txBtn=document.getElementById('tx-btn'),txHex=document.getElementById('tx-hex');"
-        "document.getElementById('tx-form').addEventListener('submit',function(e){"
-        "e.preventDefault();const v=txHex.value.trim();"
-        "const ok=/^[0-9a-f]{2}(\\s*[0-9a-f]{2})*$/i.test(v);"
-        "if(ok)txHex.removeAttribute('aria-invalid');else txHex.setAttribute('aria-invalid','true');"
-        "if(ok&&ws&&ws.readyState===1)ws.send('" WEB_LOG_TX_PREFIX "'+v);});"
-        "document.getElementById('pause-btn').addEventListener('click',function(){"
-        "paused=!paused;this.querySelector('span').textContent=paused?'Resume':'Pause';"
-        "document.getElementById('pause-icon').className='i i-'+(paused?'play':'pause');"
-        "if(!paused)render();status();});"
-        "document.getElementById('clear-btn').addEventListener('click',function(){"
-        "if(lines.length&&!confirm('Discard the '+lines.length+' captured lines?'))return;"
-        "lines.length=0;bytes=0;trimmed=0;gaps=0;reconnects=0;captureStart=new Date();render();status();});"
-        "document.getElementById('filter').addEventListener('input',function(){"
-        "filter=this.value.toLowerCase();render();});"
-        // Download header: a '#'-commented summary from /status, fetched at
-        // download time so it includes devices learned during the capture.
-        // It sits above the log because the decoder replay test skips lines
-        // before the first RX MSG but treats lines after one as its output.
-        // SSID, IP addresses and serial numbers are left out on purpose, as
-        // the file is meant to be attached to public bug reports.
-        "function fmtLocal(d){return d.getFullYear()+'-'+pad2(d.getMonth()+1)+'-'+pad2(d.getDate())+' '"
-        "+pad2(d.getHours())+':'+pad2(d.getMinutes())+':'+pad2(d.getSeconds());}"
-        // A UTC offset rather than the IANA zone name, which names a city.
-        "function fmtOff(d){const o=-d.getTimezoneOffset(),a=Math.abs(o);"
-        "return'UTC'+(o<0?'-':'+')+pad2(Math.floor(a/60))+':'+pad2(a%60);}"
-        "function fmtDur(ms){const s=Math.floor(ms/1000),d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);"
-        "return(d?d+'d ':'')+(d||h?h+'h ':'')+m+'m';}"
-        "function known(v,f){return v===null||v===undefined?'unknown':f(v);}"
-        "const yn=v=>v?'yes':'no';"
-        "function header(st,err,unk,end){"
-        "const h=['Pool Controller debug log'];"
-        "h.push('Captured:  '+fmtLocal(captureStart)+' to '+fmtLocal(end)+' ('+fmtOff(end)+')');"
-        "h.push('Lines:     '+lines.length+' ('+trimmed+' oldest discarded by the page, '+gaps+' device gaps, '+reconnects+' reconnects)');"
-        "if(!st){h.push('Status:    unavailable ('+err+')');}else{"
-        "const f=st.firmware||{},m=st.memory||{};"
-        "h.push('Firmware:  '+f.version+' (IDF '+f.idf_version+'), built '+f.compile_time);"
-        "h.push('Uptime:    '+fmtDur(st.current_ms||0)+'   Free heap: '+m.free_heap+' (min '+m.min_free_heap+')'"
-        "+'   WiFi RSSI: '+known(st.wifi_rssi,v=>v+' dBm'+(v<" STR(WIFI_RSSI_WEAK_DBM) "?' (weak)':'')));"
-        "h.push('System:    heaters '+known(st.heaters_configured,String)+', solar '+known(st.has_solar,yn)"
-        "+', separate pool/spa modes '+known(st.separate_pool_spa_modes,yn));"
-        "const devs=st.devices||[];h.push('','Devices:');"
-        "if(!devs.length)h.push('  (none seen yet)');"
-        "const w=Math.max(4,...devs.map(d=>d.name.length));"
-        "for(const d of devs){const c=d.message_counts||{};"
-        "h.push('  '+d.address+'  '+d.name.padEnd(w)+'  fw '+String(d.firmware_version||'?').padEnd(6)"
-        "+'decoded '+String(c.decoded).padStart(7)+'  unknown '+String(c.unknown).padStart(6));}"
-        "h.push('','Message counts: '+(st.message_counts?messageSummary(st.message_counts):'unknown')"
-        "+', resyncs '+resyncSummary(st.resyncs||{}));}"
-        // Unknown-message signatures, most hits first: already deduplicated,
-        // so a capture arrives with its own summary of protocol gaps. Broken
-        // frames are left out: this is for valid frames the decoder doesn't
-        // handle yet, and resyncs are already counted above.
-        "h.push('');"
-        "if(!unk.data){h.push('Unknown signatures: unavailable ('+unk.err+')');}else{"
-        "const es=(unk.data.entries||[]).filter(e=>!e.is_error).sort((a,b)=>b.hits-a.hits);"
-        "const tot=es.reduce((s,e)=>s+e.hits,0);"
-        "h.push('Unknown signatures (valid frames, most hits first): '+es.length+' held, '+tot+' hits');"
-        "if(es.length){"
-        "const sw=Math.max(...es.map(e=>e.src_name.length)),dw=Math.max(...es.map(e=>e.dst_name.length));"
-        "for(const e of es)h.push('  '+String(e.hits).padStart(7)+'  '+e.cmd+'  '+e.src_name.padEnd(sw)+' -> '+e.dst_name.padEnd(dw)"
-        "+'  '+(e.payload||'(empty)')+(e.reason!=='unhandled'?'  ['+e.reason+']':'')"
-        "+(e.raw_len>" STR(UNKNOWN_BUFFER_MAX_RAW_BYTES) "?'  (truncated, '+e.raw_len+' bytes)':''));}}"
-        "return h.map(l=>l?'# '+l:'#').join('\\n')+'\\n# ---\\n';}"
-        // Fetches JSON with a timeout, so a stalled request can't hold up the
-        // download. Returns {data} or {err}.
-        "async function getJson(u){try{const ac=new AbortController(),t=setTimeout(()=>ac.abort(),5000);"
-        "const r=await fetch(u,{signal:ac.signal});clearTimeout(t);"
-        "if(!r.ok)throw new Error('HTTP '+r.status);return{data:await r.json()};}"
-        "catch(e){return{err:e.message||String(e)};}}"
-        "document.getElementById('dl-btn').addEventListener('click',async function(){"
-        "const d=new Date();const[s,unk]=await Promise.all([getJson('/status'),getJson('/unknown_msgs')]);"
-        "const name=stampedName('pool-controller-log','txt',d);"
-        "const text=header(s.data||null,s.err,unk,d)+lines.join('\\n')+(lines.length?'\\n':'')+partial;"
-        "const url=URL.createObjectURL(new Blob([text],{type:'text/plain'}));"
-        "const a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();"
-        "a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);});"
-        "connect();status();"
-        "</script>";
+        "</form>";
 
-    return send_static_page(req, "Debug log", PAGE_LOG, page_content);
+    return send_static_page(req, "Debug log", PAGE_LOG, page_content, "log",
+                            " data-browser-max-lines='" STR(WEB_LOG_BROWSER_MAX_LINES) "'"
+                            " data-display-max-lines='" STR(WEB_LOG_DISPLAY_MAX_LINES) "'"
+                            " data-keepalive-ms='" STR(WEB_LOG_KEEPALIVE_MS) "'"
+                            " data-rssi-weak-dbm='" STR(WIFI_RSSI_WEAK_DBM) "'"
+                            " data-raw-max-bytes='" STR(UNKNOWN_BUFFER_MAX_RAW_BYTES) "'"
+                            " data-tx-prefix='" WEB_LOG_TX_PREFIX "'");
 }
 
 // ======================================================
 // URI Handlers
 // ======================================================
+
+static const httpd_uri_t root_uri = {
+    .uri = "/",
+    .method = HTTP_GET,
+    .handler = home_get_handler
+};
+
+static const httpd_uri_t wifi_uri = {
+    .uri = "/wifi",
+    .method = HTTP_GET,
+    .handler = wifi_get_handler
+};
+
+static const httpd_uri_t scan_uri = {
+    .uri = "/scan",
+    .method = HTTP_GET,
+    .handler = scan_get_handler
+};
+
+static const httpd_uri_t status_uri = {
+    .uri = "/status",
+    .method = HTTP_GET,
+    .handler = status_get_handler
+};
+
+static const httpd_uri_t status_view_uri = {
+    .uri = "/status_view",
+    .method = HTTP_GET,
+    .handler = status_view_get_handler
+};
+
+static const httpd_uri_t device_uri = {
+    .uri = "/device",
+    .method = HTTP_GET,
+    .handler = device_get_handler
+};
+
+static const httpd_uri_t mqtt_config_get_uri = {
+    .uri = "/mqtt_config",
+    .method = HTTP_GET,
+    .handler = mqtt_config_get_handler
+};
+
+static const httpd_uri_t update_get_uri = {
+    .uri = "/update",
+    .method = HTTP_GET,
+    .handler = update_get_handler
+};
+
+static const httpd_uri_t update_check_uri = {
+    .uri = "/update/check",
+    .method = HTTP_GET,
+    .handler = update_check_handler
+};
+
+static const httpd_uri_t unknown_msgs_json_uri = {
+    .uri = "/unknown_msgs",
+    .method = HTTP_GET,
+    .handler = unknown_msgs_json_handler
+};
+
+static const httpd_uri_t log_view_uri = {
+    .uri = "/log_view",
+    .method = HTTP_GET,
+    .handler = log_view_handler
+};
+
+static const httpd_uri_t unknown_msgs_view_uri = {
+    .uri = "/unknown_msgs_view",
+    .method = HTTP_GET,
+    .handler = unknown_msgs_view_handler
+};
+
+// Every POST changes state, so all of them are registered through
+// post_guard, which runs the route's handler only for a request that passes
+// the cross-site check (web_origin.h)
+typedef struct {
+    const char *uri;
+    esp_err_t (*handler)(httpd_req_t *req);
+} post_route_t;
 
 static const char BLE_PAGE[] =
     "<div class='page-head'><h1>Bluetooth</h1></div>"
@@ -2681,36 +2284,13 @@ static esp_err_t ble_page_get(httpd_req_t *req)
         ESP_LOGI(TAG, "Downloading Viron correlation trace");
         return viron_trace_download(req);
     }
-    return send_static_page(req, "Bluetooth", PAGE_BLE, BLE_PAGE);
+    send_page_start(req,"Bluetooth",PAGE_BLE);send_str(req,BLE_PAGE);send_page_end(req);return ESP_OK;
 }
 
 static const httpd_uri_t ble_page_uri = {
     .uri = "/ble", .method = HTTP_GET, .handler = ble_page_get
 };
 
-static const httpd_uri_t root_uri = {
-    .uri = "/",
-    .method = HTTP_GET,
-    .handler = home_get_handler
-};
-
-static const httpd_uri_t wifi_uri = {
-    .uri = "/wifi",
-    .method = HTTP_GET,
-    .handler = wifi_get_handler
-};
-
-static const httpd_uri_t scan_uri = {
-    .uri = "/scan",
-    .method = HTTP_GET,
-    .handler = scan_get_handler
-};
-
-static const httpd_uri_t provision_uri = {
-    .uri = "/provision",
-    .method = HTTP_POST,
-    .handler = provision_post_handler
-};
 
 static esp_err_t chlor_target_post_handler(httpd_req_t *req)
 {
@@ -2739,111 +2319,30 @@ static esp_err_t chlor_target_post_handler(httpd_req_t *req)
     bool ok = chlorinator_setpoint_send(strcmp(kind, "ph") == 0, body, used);
     return send_json(req, ok ? "{\"success\":true}" : "{\"success\":false}");
 }
-static const httpd_uri_t chlor_target_uri = {
-    .uri = "/chlorinator/target", .method = HTTP_POST, .handler = chlor_target_post_handler
+
+static const post_route_t POST_ROUTES[] = {
+    { "/chlorinator/target", chlor_target_post_handler },
+    { "/provision",          provision_post_handler },
+    { "/mqtt_config",        mqtt_config_post_handler },
+    { "/update",             update_post_handler },
+    { "/update/github",      update_github_post_handler },
+    { "/update/auto_check",  update_auto_check_post_handler },
+    { "/usage_report",       usage_report_post_handler },
+    { "/tcp_bridge",         tcp_bridge_post_handler },
+    { "/reboot",             reboot_post_handler },
+    { "/ha-reset",           ha_reset_post_handler },
+    { "/unknown_msgs/clear", unknown_msgs_clear_handler },
 };
 
-static const httpd_uri_t status_uri = {
-    .uri = "/status",
-    .method = HTTP_GET,
-    .handler = status_get_handler
-};
-
-static const httpd_uri_t status_view_uri = {
-    .uri = "/status_view",
-    .method = HTTP_GET,
-    .handler = status_view_get_handler
-};
-
-static const httpd_uri_t device_uri = {
-    .uri = "/device",
-    .method = HTTP_GET,
-    .handler = device_get_handler
-};
-
-static const httpd_uri_t mqtt_config_get_uri = {
-    .uri = "/mqtt_config",
-    .method = HTTP_GET,
-    .handler = mqtt_config_get_handler
-};
-
-static const httpd_uri_t mqtt_config_post_uri = {
-    .uri = "/mqtt_config",
-    .method = HTTP_POST,
-    .handler = mqtt_config_post_handler
-};
-
-static const httpd_uri_t update_get_uri = {
-    .uri = "/update",
-    .method = HTTP_GET,
-    .handler = update_get_handler
-};
-
-static const httpd_uri_t update_post_uri = {
-    .uri = "/update",
-    .method = HTTP_POST,
-    .handler = update_post_handler
-};
-
-static const httpd_uri_t update_check_uri = {
-    .uri = "/update/check",
-    .method = HTTP_GET,
-    .handler = update_check_handler
-};
-
-static const httpd_uri_t update_github_uri = {
-    .uri = "/update/github",
-    .method = HTTP_POST,
-    .handler = update_github_post_handler
-};
-
-static const httpd_uri_t update_auto_check_uri = {
-    .uri = "/update/auto_check",
-    .method = HTTP_POST,
-    .handler = update_auto_check_post_handler
-};
-
-static const httpd_uri_t usage_report_post_uri = {
-    .uri = "/usage_report",
-    .method = HTTP_POST,
-    .handler = usage_report_post_handler
-};
-
-static const httpd_uri_t reboot_post_uri = {
-    .uri = "/reboot",
-    .method = HTTP_POST,
-    .handler = reboot_post_handler
-};
-
-static const httpd_uri_t ha_reset_post_uri = {
-    .uri = "/ha-reset",
-    .method = HTTP_POST,
-    .handler = ha_reset_post_handler
-};
-
-static const httpd_uri_t unknown_msgs_json_uri = {
-    .uri = "/unknown_msgs",
-    .method = HTTP_GET,
-    .handler = unknown_msgs_json_handler
-};
-
-static const httpd_uri_t unknown_msgs_clear_uri = {
-    .uri = "/unknown_msgs/clear",
-    .method = HTTP_POST,
-    .handler = unknown_msgs_clear_handler
-};
-
-static const httpd_uri_t log_view_uri = {
-    .uri = "/log_view",
-    .method = HTTP_GET,
-    .handler = log_view_handler
-};
-
-static const httpd_uri_t unknown_msgs_view_uri = {
-    .uri = "/unknown_msgs_view",
-    .method = HTTP_GET,
-    .handler = unknown_msgs_view_handler
-};
+static esp_err_t post_guard(httpd_req_t *req)
+{
+    if (!web_origin_request_allowed(req)) {
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Cross-site request rejected");
+        return ESP_FAIL;
+    }
+    const post_route_t *route = (const post_route_t *)req->user_ctx;
+    return route->handler(req);
+}
 
 
 
@@ -2879,6 +2378,13 @@ extern const char _binary_oat_min_css_start[];
 // main/static/app.css + app.js  (this project's theme and shared page helpers)
 extern const char _binary_app_css_start[];
 extern const char _binary_app_js_start[];
+
+// Each page's own script, main/static/<name>.js, linked by send_page_script.
+// A new one is added here and to EMBED_TXTFILES in main/CMakeLists.txt.
+#define PAGE_SCRIPTS(X) \
+    X(dashboard) X(device) X(wifi) X(status) X(mqtt) X(firmware) X(unknown_msgs) X(log)
+#define DECLARE_PAGE_SCRIPT(name) extern const char _binary_##name##_js_start[];
+PAGE_SCRIPTS(DECLARE_PAGE_SCRIPT)
 
 // --- File table ---
 
@@ -2920,6 +2426,16 @@ static const static_file_t STATIC_FILES[] = {
         .content_type  = "application/javascript",
         .cache_control = "max-age=604800",
     },
+    // Linked with ?v=<build hash> too (send_page_script). Unlike app.js they
+    // hold non-ASCII text (°, ·, …), so their charset is given
+#define PAGE_SCRIPT_FILE(name) {                                   \
+        .uri           = "/static/" #name ".js",                   \
+        .content       = _binary_##name##_js_start,                \
+        .content_end   = NULL,                                     \
+        .content_type  = "application/javascript; charset=utf-8",  \
+        .cache_control = "max-age=604800",                         \
+    },
+    PAGE_SCRIPTS(PAGE_SCRIPT_FILE)
 };
 #define STATIC_FILES_COUNT (sizeof(STATIC_FILES) / sizeof(STATIC_FILES[0]))
 
@@ -3013,28 +2529,27 @@ esp_err_t web_handlers_register(httpd_handle_t server)
     httpd_register_uri_handler(server, &root_uri);
     httpd_register_uri_handler(server, &wifi_uri);
     httpd_register_uri_handler(server, &scan_uri);
-    httpd_register_uri_handler(server, &provision_uri);
     httpd_register_uri_handler(server, &status_uri);
-    httpd_register_uri_handler(server, &chlor_target_uri);
     httpd_register_uri_handler(server, &status_view_uri);
     httpd_register_uri_handler(server, &device_uri);
     httpd_register_uri_handler(server, &mqtt_config_get_uri);
-    httpd_register_uri_handler(server, &mqtt_config_post_uri);
     httpd_register_uri_handler(server, &update_get_uri);
-    httpd_register_uri_handler(server, &update_post_uri);
     httpd_register_uri_handler(server, &update_check_uri);
-    httpd_register_uri_handler(server, &update_github_uri);
-    httpd_register_uri_handler(server, &update_auto_check_uri);
-    httpd_register_uri_handler(server, &usage_report_post_uri);
-    httpd_register_uri_handler(server, &reboot_post_uri);
-    httpd_register_uri_handler(server, &ha_reset_post_uri);
     httpd_register_uri_handler(server, &unknown_msgs_json_uri);
-    httpd_register_uri_handler(server, &unknown_msgs_clear_uri);
     httpd_register_uri_handler(server, &unknown_msgs_view_uri);
-    httpd_register_uri_handler(server, &log_view_uri);
-    esp_err_t ble_page_rc = httpd_register_uri_handler(server, &ble_page_uri);
-    if (ble_page_rc != ESP_OK) ESP_LOGW(TAG, "Bluetooth page endpoint: %s", esp_err_to_name(ble_page_rc));
+    // httpd copies the URI and handler fields, so a stack descriptor is fine
+    for (size_t i = 0; i < sizeof(POST_ROUTES) / sizeof(POST_ROUTES[0]); i++) {
+        httpd_uri_t post_uri = {
+            .uri      = POST_ROUTES[i].uri,
+            .method   = HTTP_POST,
+            .handler  = post_guard,
+            .user_ctx = (void *)&POST_ROUTES[i],
+        };
+        httpd_register_uri_handler(server, &post_uri);
+    }
+    httpd_register_uri_handler(server, &ble_page_uri);
     ble_manager_register(server);
+    httpd_register_uri_handler(server, &log_view_uri);
     web_log_register(server);                                 // /ws/log WebSocket
     httpd_register_uri_handler(server, &static_files_uri);  // /static/* wildcard
     httpd_register_uri_handler(server, &favicon_redirect_uri); // /favicon.ico -> /static/favicon.ico

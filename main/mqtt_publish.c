@@ -1,5 +1,6 @@
 #include "mqtt_publish.h"
 #include "mqtt_poolclient.h"
+#include "mqtt_topic.h"
 #include "mqtt_discovery.h"
 #include "pool_state.h"
 #include "message_decoder.h"
@@ -9,10 +10,30 @@
 #include "cJSON.h"
 #include <string.h>
 #include <inttypes.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 static const char *TAG = "MQTT_PUBLISH";
+
+// Appends to a payload being built in buf, which holds *len characters so far.
+// A piece that doesn't fit sets *len to size, so the appends after it write
+// nothing and the caller sees the payload was cut off: check *len < size
+// before using buf.
+__attribute__((format(printf, 4, 5)))
+static void payload_appendf(char *buf, size_t size, size_t *len, const char *fmt, ...)
+{
+    if (*len >= size) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + *len, size - *len, fmt, ap);
+    va_end(ap);
+    *len = (n < 0 || (size_t)n >= size - *len) ? size : *len + (size_t)n;
+}
+
+// Everything from here to s_channel_discovery_name records what has been
+// published. All of it starts zeroed, and mqtt_publish_forget() must zero each
+// one again, so add any new record of what was sent there too.
 
 // Last published state (for change detection) - using pool_state_t as single source of truth
 static pool_state_t s_last_published_state = {0};
@@ -24,19 +45,20 @@ static struct {
     bool valves[MAX_VALVE_SLOTS];
     bool heaters[MAX_HEATERS];
     bool gas_heaters[MAX_HEATERS];
+    bool heater_heating[MAX_HEATERS];
     bool heater_setpoints[MAX_HEATERS];
     bool favourite;
     bool temp_sensors[MAX_SEEN_DEVICES][2];   // [dev_idx][sensor_index-1]
     bool ph;
     bool orp;
+    bool viron_ph_control,viron_orp_control;
     bool ph_setpoint;
     bool orp_setpoint;
-    bool viron_ph_control;
-    bool viron_orp_control;
     bool chlor_output_level;
     bool chlor_stats[CHLOR_STAT_COUNT];
     bool pump;
     bool service_mode;
+    bool backwash;
 } s_discovery_published = {0};
 
 // Whether each temperature sensor's last publish was a not-connected null, so
@@ -78,6 +100,85 @@ static bool s_pump_discovery_with_power;
 // a new one.
 static char s_channel_discovery_name[MAX_CHANNELS][32];
 
+// mqtt_client_connect_count() as of the last resync
+static unsigned s_resync_connect_count;
+
+void mqtt_publish_forget(void)
+{
+    memset(&s_last_published_state, 0, sizeof(s_last_published_state));
+    memset(&s_discovery_published, 0, sizeof(s_discovery_published));
+    memset(s_temp_null_published, 0, sizeof(s_temp_null_published));
+    memset(s_light_discovery_type, 0, sizeof(s_light_discovery_type));
+    memset(s_power_fields_published, 0, sizeof(s_power_fields_published));
+    memset(s_last_configured_watts, 0, sizeof(s_last_configured_watts));
+    memset(s_last_power_watts_valid, 0, sizeof(s_last_power_watts_valid));
+    s_last_filter_pump_type = FILTER_PUMP_TYPE_UNKNOWN;
+    memset(s_channel_discovery_type, 0, sizeof(s_channel_discovery_type));
+    memset(s_last_power_watts, 0, sizeof(s_last_power_watts));
+    s_pump_discovery_with_power = false;
+    memset(s_channel_discovery_name, 0, sizeof(s_channel_discovery_name));
+}
+
+// Publish every entity the state holds, with the same conditions the decoder
+// applies when it publishes them. Device-level discovery (mode, favourite,
+// update and the buttons) is sent by mqtt_publish_discovery() on connect.
+static void republish_all(const pool_state_t *state)
+{
+    if (state->mode_valid) {
+        mqtt_publish_mode(state);
+    }
+    for (int i = 0; i < MAX_HEATERS; i++) {
+        bool known;
+        if (heater_configured(state, i, &known)) {
+            mqtt_publish_heater_config(state, i);
+        }
+    }
+    for (int i = 0; i < MAX_CHANNELS; i++) {
+        if (state->channels[i].configured) {
+            mqtt_publish_channel(state, i + 1);
+        }
+    }
+    for (int i = 0; i < MAX_LIGHT_ZONES; i++) {
+        if (state->lighting[i].configured) {
+            mqtt_publish_light(state, i + 1);
+        }
+    }
+    for (int i = 0; i < MAX_VALVE_SLOTS; i++) {
+        if (state->valves[i].configured) {
+            mqtt_publish_valve(state, i + 1);
+        }
+    }
+    for (int i = 0; i < state->num_seen_devices; i++) {
+        const seen_device_t *d = &state->seen_devices[i];
+        if (d->has_temp_sensors) {
+            mqtt_publish_temperature_reading(state, i, 1);
+            if (!d->single_sensor_source) {
+                mqtt_publish_temperature_reading(state, i, 2);
+            }
+        }
+    }
+    if (state->pump_speed_valid || state->pump_power_watts_valid) {
+        mqtt_publish_pump(state);
+    }
+    mqtt_publish_chlorinator(state);
+    mqtt_publish_service_mode(state);
+    mqtt_publish_backwash(state);
+    mqtt_publish_favourite(state);
+}
+
+void mqtt_publish_resync(const pool_state_t *current_state)
+{
+    unsigned connects = mqtt_client_connect_count();
+    if (connects == s_resync_connect_count) {
+        return;
+    }
+    s_resync_connect_count = connects;
+
+    ESP_LOGI(TAG, "MQTT connected - republishing all state");
+    mqtt_publish_forget();
+    republish_all(current_state);
+}
+
 // ======================================================
 // Setpoint and Temperature Publishing
 // ======================================================
@@ -117,11 +218,8 @@ void mqtt_publish_heater_setpoints(const pool_state_t *current_state, int index)
         s_discovery_published.heater_setpoints[index] = true;
     }
 
-    char device_id[32];
-    mqtt_get_device_id(device_id, sizeof(device_id));
-
-    char topic[128];
-    snprintf(topic, sizeof(topic), "pool/%s/heater/%d/setpoints/state", device_id, index);
+    char topic[MQTT_TOPIC_MAX];
+    mqtt_topic(topic, sizeof(topic), "heater/%d/setpoints/state", index);
 
     char payload[256];
     snprintf(payload, sizeof(payload),
@@ -142,7 +240,6 @@ void mqtt_publish_heater_setpoints(const pool_state_t *current_state, int index)
 
 void mqtt_publish_temperature_reading(const pool_state_t *current_state, int dev_idx, uint8_t sensor_index)
 {
-    if (!mqtt_client_is_connected()) return;
     if (dev_idx < 0 || dev_idx >= current_state->num_seen_devices) return;
     if (sensor_index < 1 || sensor_index > 2) return;
 
@@ -161,9 +258,6 @@ void mqtt_publish_temperature_reading(const pool_state_t *current_state, int dev
     // Do not cache the whole device: that would mark its other sensor as
     // published before that sensor's own call has run.
 
-    char device_id[32];
-    mqtt_get_device_id(device_id, sizeof(device_id));
-
     char slug[24];
     get_device_slug(d->addr_hi, d->addr_lo, slug, sizeof(slug));
 
@@ -177,9 +271,9 @@ void mqtt_publish_temperature_reading(const pool_state_t *current_state, int dev
 
     char topic[160];
     if (d->single_sensor_source) {
-        snprintf(topic, sizeof(topic), "pool/%s/temperature/%s/state", device_id, slug);
+        mqtt_topic(topic, sizeof(topic), "temperature/%s/state", slug);
     } else {
-        snprintf(topic, sizeof(topic), "pool/%s/temperature/%s/%u/state", device_id, slug, sensor_index);
+        mqtt_topic(topic, sizeof(topic), "temperature/%s/%u/state", slug, sensor_index);
     }
 
     char payload[64];
@@ -227,11 +321,8 @@ void mqtt_publish_heater(const pool_state_t *current_state, int index)
         s_discovery_published.heaters[index] = true;
     }
 
-    char device_id[32];
-    mqtt_get_device_id(device_id, sizeof(device_id));
-
-    char topic[128];
-    snprintf(topic, sizeof(topic), "pool/%s/heater/%d/state", device_id, index);
+    char topic[MQTT_TOPIC_MAX];
+    mqtt_topic(topic, sizeof(topic), "heater/%d/state", index);
 
     const char *payload = heater->on ? "ON" : "OFF";
     mqtt_publish(topic, payload, 0, true);
@@ -241,6 +332,42 @@ void mqtt_publish_heater(const pool_state_t *current_state, int index)
     s_last_published_state.heaters[index].valid = true;
 
     ESP_LOGI(TAG, "Published heater %d: %s", index, payload);
+}
+
+void mqtt_publish_heater_heating(const pool_state_t *current_state, int index)
+{
+    if (index < 0 || index >= MAX_HEATERS) {
+        return;
+    }
+    if (!heater_publishable(current_state, index)) {
+        return;
+    }
+
+    const pool_heater_t *heater = &current_state->heaters[index];
+    pool_heater_t *last = &s_last_published_state.heaters[index];
+    if (last->heating_valid && last->heating == heater->heating) {
+        return;
+    }
+
+    if (!s_discovery_published.heater_heating[index]) {
+        mqtt_publish_heater_heating_discovery_single(index);
+        s_discovery_published.heater_heating[index] = true;
+    }
+
+    char topic[MQTT_TOPIC_MAX];
+    mqtt_topic(topic, sizeof(topic), "heater/%d/action/state", index);
+
+    // JSON so that the heater's switch can carry it as an attribute too, for
+    // a dashboard tile's state_content, as a channel carries "running"
+    char payload[32];
+    snprintf(payload, sizeof(payload), "{\"action\":\"%s\"}",
+             heater->heating ? HEATER_ACTION_HEATING : HEATER_ACTION_IDLE);
+    mqtt_publish(topic, payload, 0, true);
+
+    last->heating = heater->heating;
+    last->heating_valid = true;
+
+    ESP_LOGI(TAG, "Published heater %d action: %s", index, payload);
 }
 
 void mqtt_publish_gas_heater(const pool_state_t *current_state, int index)
@@ -276,11 +403,8 @@ void mqtt_publish_gas_heater(const pool_state_t *current_state, int index)
         s_discovery_published.gas_heaters[index] = true;
     }
 
-    char device_id[32];
-    mqtt_get_device_id(device_id, sizeof(device_id));
-
-    char topic[128];
-    snprintf(topic, sizeof(topic), "pool/%s/heater/%d/gas_status/state", device_id, index);
+    char topic[MQTT_TOPIC_MAX];
+    mqtt_topic(topic, sizeof(topic), "heater/%d/gas_status/state", index);
 
     const char *status_name = (heater->status < HEATER_STATUS_NAME_COUNT)
                                ? HEATER_STATUS_NAMES[heater->status] : "unknown";
@@ -328,6 +452,7 @@ void mqtt_publish_heater_config(const pool_state_t *current_state, int index)
         mqtt_remove_heater_discovery(index);
         s_discovery_published.heaters[index]          = false;
         s_discovery_published.gas_heaters[index]      = false;
+        s_discovery_published.heater_heating[index]   = false;
         s_discovery_published.heater_setpoints[index] = false;
         memset(&s_last_published_state.heaters[index], 0, sizeof(s_last_published_state.heaters[index]));
         return;
@@ -337,6 +462,9 @@ void mqtt_publish_heater_config(const pool_state_t *current_state, int index)
     const pool_heater_t *heater = &current_state->heaters[index];
     if (heater->valid) {
         mqtt_publish_heater(current_state, index);
+    }
+    if (heater->heating_valid) {
+        mqtt_publish_heater_heating(current_state, index);
     }
     if (heater_setpoint_valid(heater)) {
         mqtt_publish_heater_setpoints(current_state, index);
@@ -357,11 +485,8 @@ void mqtt_publish_mode(const pool_state_t *current_state)
         return;  // No change, skip publish
     }
 
-    char device_id[32];
-    mqtt_get_device_id(device_id, sizeof(device_id));
-
-    char topic[128];
-    snprintf(topic, sizeof(topic), "pool/%s/mode/state", device_id);
+    char topic[MQTT_TOPIC_MAX];
+    mqtt_topic(topic, sizeof(topic), "mode/state");
 
     const char *payload = (current_state->mode == MODE_SPA) ? "Spa" : (current_state->mode == MODE_POOL) ? "Pool" : "Unknown";
     mqtt_publish(topic, payload, 0, true);
@@ -533,11 +658,8 @@ void mqtt_publish_channel(const pool_state_t *current_state, uint8_t channel_id)
         return;  // No change, skip publish
     }
 
-    char device_id[32];
-    mqtt_get_device_id(device_id, sizeof(device_id));
-
-    char topic[128];
-    snprintf(topic, sizeof(topic), "pool/%s/channel/%d/state", device_id, channel_id);
+    char topic[MQTT_TOPIC_MAX];
+    mqtt_topic(topic, sizeof(topic), "channel/%d/state", channel_id);
 
     const char *state_name = channel_state_name(channel->state);
 
@@ -559,7 +681,7 @@ void mqtt_publish_channel(const pool_state_t *current_state, uint8_t channel_id)
 
     if (payload) {
         mqtt_publish(topic, payload, 0, true);
-        free(payload);
+        cJSON_free(payload);
     }
 
     // Update last published state
@@ -591,11 +713,8 @@ void mqtt_publish_system_power(void)
     // just the configured figure; 0 means unset, and the sensors are dropped.
     mqtt_publish_system_power_discovery_single(watts != 0);
 
-    char device_id[32];
-    mqtt_get_device_id(device_id, sizeof(device_id));
-
-    char topic[128];
-    snprintf(topic, sizeof(topic), "pool/%s/system/power/state", device_id);
+    char topic[MQTT_TOPIC_MAX];
+    mqtt_topic(topic, sizeof(topic), "system/power/state");
 
     cJSON *root = cJSON_CreateObject();
     cJSON_AddNumberToObject(root, "configured_watts", watts);
@@ -605,17 +724,14 @@ void mqtt_publish_system_power(void)
 
     if (payload) {
         mqtt_publish(topic, payload, 0, true);
-        free(payload);
+        cJSON_free(payload);
     }
 }
 
 void mqtt_publish_system_energy(double energy_kwh)
 {
-    char device_id[32];
-    mqtt_get_device_id(device_id, sizeof(device_id));
-
-    char topic[128];
-    snprintf(topic, sizeof(topic), "pool/%s/system/energy/state", device_id);
+    char topic[MQTT_TOPIC_MAX];
+    mqtt_topic(topic, sizeof(topic), "system/energy/state");
 
     cJSON *root = cJSON_CreateObject();
     cJSON_AddNumberToObject(root, "energy_kwh", energy_kwh);
@@ -624,8 +740,33 @@ void mqtt_publish_system_energy(double energy_kwh)
 
     if (payload) {
         mqtt_publish(topic, payload, 0, true);
-        free(payload);
+        cJSON_free(payload);
     }
+}
+
+void mqtt_publish_device_diagnostics(int rssi, uint32_t free_heap, uint32_t min_free_heap)
+{
+    char topic[MQTT_TOPIC_MAX];
+    mqtt_topic(topic, sizeof(topic), "system/diagnostics/state");
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "wifi_rssi", rssi);
+    cJSON_AddNumberToObject(root, "free_heap", free_heap);
+    cJSON_AddNumberToObject(root, "min_free_heap", min_free_heap);
+    char *payload = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+
+    if (payload) {
+        mqtt_publish(topic, payload, 0, true);
+        cJSON_free(payload);
+    }
+}
+
+esp_err_t mqtt_publish_last_boot(const char *iso_timestamp)
+{
+    char topic[MQTT_TOPIC_MAX];
+    mqtt_topic(topic, sizeof(topic), "system/last_boot/state");
+    return mqtt_publish(topic, iso_timestamp, 1, true);
 }
 
 void mqtt_publish_channel_energy(uint8_t channel_id, double energy_kwh)
@@ -634,11 +775,8 @@ void mqtt_publish_channel_energy(uint8_t channel_id, double energy_kwh)
         return;
     }
 
-    char device_id[32];
-    mqtt_get_device_id(device_id, sizeof(device_id));
-
-    char topic[128];
-    snprintf(topic, sizeof(topic), "pool/%s/channel/%d/energy/state", device_id, channel_id);
+    char topic[MQTT_TOPIC_MAX];
+    mqtt_topic(topic, sizeof(topic), "channel/%d/energy/state", channel_id);
 
     cJSON *root = cJSON_CreateObject();
     cJSON_AddNumberToObject(root, "energy_kwh", energy_kwh);
@@ -647,7 +785,7 @@ void mqtt_publish_channel_energy(uint8_t channel_id, double energy_kwh)
 
     if (payload) {
         mqtt_publish(topic, payload, 0, true);
-        free(payload);
+        cJSON_free(payload);
     }
 }
 
@@ -707,11 +845,8 @@ void mqtt_publish_light(const pool_state_t *current_state, uint8_t zone)
         return;  // No change, skip publish
     }
 
-    char device_id[32];
-    mqtt_get_device_id(device_id, sizeof(device_id));
-
-    char topic[128];
-    snprintf(topic, sizeof(topic), "pool/%s/light/%d/state", device_id, zone);
+    char topic[MQTT_TOPIC_MAX];
+    mqtt_topic(topic, sizeof(topic), "light/%d/state", zone);
 
     const char *state_name = off_auto_on_name(light->state);
 
@@ -741,7 +876,7 @@ void mqtt_publish_light(const pool_state_t *current_state, uint8_t zone)
 
     if (payload) {
         mqtt_publish(topic, payload, 0, true);
-        free(payload);
+        cJSON_free(payload);
     }
 
     // Update last published state
@@ -764,21 +899,13 @@ void mqtt_publish_light(const pool_state_t *current_state, uint8_t zone)
 
 void mqtt_publish_chlorinator(const pool_state_t *current_state)
 {
+    if(current_state->viron_ph_setpoint_seen&&!s_discovery_published.viron_ph_control){mqtt_publish_viron_setpoint_control(true);s_discovery_published.viron_ph_control=true;}
+    if(current_state->viron_orp_setpoint_seen&&!s_discovery_published.viron_orp_control){mqtt_publish_viron_setpoint_control(false);s_discovery_published.viron_orp_control=true;}
     ESP_LOGI(TAG, "Prepare to Publish chlorinator: pH=%d (valid=%d), ORP=%d (valid=%d), pH_sp=%d, ORP_sp=%d, salt=%d (valid=%d)",
              current_state->ph_reading, current_state->ph_valid,
              current_state->orp_reading, current_state->orp_valid,
              current_state->ph_setpoint, current_state->orp_setpoint,
              current_state->chlor_output_level, current_state->chlor_output_level_valid);
-
-    // Publish the controls only after a Viron confirmation has been seen.
-    if (current_state->viron_ph_setpoint_seen && !s_discovery_published.viron_ph_control) {
-        mqtt_publish_viron_setpoint_control(true);
-        s_discovery_published.viron_ph_control = true;
-    }
-    if (current_state->viron_orp_setpoint_seen && !s_discovery_published.viron_orp_control) {
-        mqtt_publish_viron_setpoint_control(false);
-        s_discovery_published.viron_orp_control = true;
-    }
 
     // Check if anything changed
     if (s_last_published_state.ph_valid == current_state->ph_valid &&
@@ -826,67 +953,70 @@ void mqtt_publish_chlorinator(const pool_state_t *current_state)
         }
     }
 
-    char device_id[32];
-    mqtt_get_device_id(device_id, sizeof(device_id));
-
-    char topic[128];
-    snprintf(topic, sizeof(topic), "pool/%s/chlorinator/state", device_id);
+    char topic[MQTT_TOPIC_MAX];
+    mqtt_topic(topic, sizeof(topic), "chlorinator/state");
 
     char payload[512];
-    int len = snprintf(payload, sizeof(payload), "{");
+    size_t len = 0;
+    payload_appendf(payload, sizeof(payload), &len, "{");
 
     // pH reading
     if (current_state->ph_valid) {
-        len += snprintf(payload + len, sizeof(payload) - len,
-                       "\"ph\":%.1f", current_state->ph_reading / 10.0);
+        payload_appendf(payload, sizeof(payload), &len,
+                        "\"ph\":%.1f", current_state->ph_reading / (double)CHLOR_PH_SCALE);
     } else {
-        len += snprintf(payload + len, sizeof(payload) - len, "\"ph\":null");
+        payload_appendf(payload, sizeof(payload), &len, "\"ph\":null");
     }
 
     // pH setpoint
     if (current_state->ph_setpoint_valid) {
-        len += snprintf(payload + len, sizeof(payload) - len,
-                       ",\"ph_setpoint\":%.1f", current_state->ph_setpoint / 10.0);
+        payload_appendf(payload, sizeof(payload), &len,
+                        ",\"ph_setpoint\":%.1f", current_state->ph_setpoint / (double)CHLOR_PH_SCALE);
     } else {
-        len += snprintf(payload + len, sizeof(payload) - len, ",\"ph_setpoint\":null");
+        payload_appendf(payload, sizeof(payload), &len, ",\"ph_setpoint\":null");
     }
 
     // ORP reading
     if (current_state->orp_valid) {
-        len += snprintf(payload + len, sizeof(payload) - len,
-                       ",\"orp\":%d", current_state->orp_reading);
+        payload_appendf(payload, sizeof(payload), &len,
+                        ",\"orp\":%d", current_state->orp_reading);
     } else {
-        len += snprintf(payload + len, sizeof(payload) - len, ",\"orp\":null");
+        payload_appendf(payload, sizeof(payload), &len, ",\"orp\":null");
     }
 
     // ORP setpoint
     if (current_state->orp_setpoint_valid) {
-        len += snprintf(payload + len, sizeof(payload) - len,
-                       ",\"orp_setpoint\":%d", current_state->orp_setpoint);
+        payload_appendf(payload, sizeof(payload), &len,
+                        ",\"orp_setpoint\":%d", current_state->orp_setpoint);
     } else {
-        len += snprintf(payload + len, sizeof(payload) - len, ",\"orp_setpoint\":null");
+        payload_appendf(payload, sizeof(payload), &len, ",\"orp_setpoint\":null");
     }
 
     // Chlorinator statistics: pH is stored x10, the rest in whole units
     for (int i = 0; i < CHLOR_STAT_COUNT; i++) {
         const char *key = mqtt_chlor_stat_key((chlor_stat_t)i);
         if (!current_state->chlor_stats_valid[i]) {
-            len += snprintf(payload + len, sizeof(payload) - len, ",\"%s\":null", key);
+            payload_appendf(payload, sizeof(payload), &len, ",\"%s\":null", key);
         } else if (chlor_stat_is_ph((chlor_stat_t)i)) {
-            len += snprintf(payload + len, sizeof(payload) - len,
-                           ",\"%s\":%.1f", key, current_state->chlor_stats[i] / 10.0);
+            payload_appendf(payload, sizeof(payload), &len,
+                            ",\"%s\":%.1f", key, current_state->chlor_stats[i] / (double)CHLOR_PH_SCALE);
         } else {
-            len += snprintf(payload + len, sizeof(payload) - len,
-                           ",\"%s\":%" PRIu32, key, current_state->chlor_stats[i]);
+            payload_appendf(payload, sizeof(payload), &len,
+                            ",\"%s\":%" PRIu32, key, current_state->chlor_stats[i]);
         }
     }
 
     // Salt chlorinator setpoint
     if (current_state->chlor_output_level_valid) {
-        len += snprintf(payload + len, sizeof(payload) - len,
-                       ",\"chlor_output_level\":%d}", current_state->chlor_output_level);
+        payload_appendf(payload, sizeof(payload), &len,
+                        ",\"chlor_output_level\":%d}", current_state->chlor_output_level);
     } else {
-        len += snprintf(payload + len, sizeof(payload) - len, "}");
+        payload_appendf(payload, sizeof(payload), &len, "}");
+    }
+    if (len >= sizeof(payload)) {
+        ESP_LOGE(TAG, "Chlorinator state is too long for its %u-byte buffer, not published",
+                 (unsigned)sizeof(payload));
+        return;
     }
 
     mqtt_publish(topic, payload, 0, true);
@@ -908,7 +1038,7 @@ void mqtt_publish_chlorinator(const pool_state_t *current_state)
            sizeof(current_state->chlor_stats_valid));
 
     ESP_LOGI(TAG, "Published chlorinator: pH=%.1f (sp=%.1f), ORP=%d (sp=%d), chlor_output_level=%d",
-             current_state->ph_reading / 10.0, current_state->ph_setpoint / 10.0,
+             current_state->ph_reading / (double)CHLOR_PH_SCALE, current_state->ph_setpoint / (double)CHLOR_PH_SCALE,
              current_state->orp_reading, current_state->orp_setpoint,
              current_state->chlor_output_level);
 }
@@ -919,7 +1049,6 @@ void mqtt_publish_chlorinator(const pool_state_t *current_state)
 
 void mqtt_publish_pump(const pool_state_t *current_state)
 {
-    if (!mqtt_client_is_connected()) return;
     ESP_LOGD(TAG, "mqtt_publish_pump: speed_rpm=%d valid=%d",
              current_state->pump_speed, current_state->pump_speed_valid);
 
@@ -937,29 +1066,32 @@ void mqtt_publish_pump(const pool_state_t *current_state)
         s_pump_discovery_with_power = with_power;
     }
 
-    char device_id[32];
-    mqtt_get_device_id(device_id, sizeof(device_id));
-
-    char topic[128];
-    snprintf(topic, sizeof(topic), "pool/%s/pump/state", device_id);
+    char topic[MQTT_TOPIC_MAX];
+    mqtt_topic(topic, sizeof(topic), "pump/state");
 
     char payload[128];
-    int len = snprintf(payload, sizeof(payload), "{");
+    size_t len = 0;
+    payload_appendf(payload, sizeof(payload), &len, "{");
 
     // Pump speed
     if (current_state->pump_speed_valid) {
-        len += snprintf(payload + len, sizeof(payload) - len,
-                       "\"speed_rpm\":%d,", current_state->pump_speed);
+        payload_appendf(payload, sizeof(payload), &len,
+                        "\"speed_rpm\":%d,", current_state->pump_speed);
     } else {
-        len += snprintf(payload + len, sizeof(payload) - len, "\"speed_rpm\":null,");
+        payload_appendf(payload, sizeof(payload), &len, "\"speed_rpm\":null,");
     }
     
     // Pump power
     if (current_state->pump_power_watts_valid) {
-        len += snprintf(payload + len, sizeof(payload) - len,
-                       "\"power_watts\":%d}", current_state->pump_power_watts);
+        payload_appendf(payload, sizeof(payload), &len,
+                        "\"power_watts\":%d}", current_state->pump_power_watts);
     } else {
-        len += snprintf(payload + len, sizeof(payload) - len, "\"power_watts\":null}");
+        payload_appendf(payload, sizeof(payload), &len, "\"power_watts\":null}");
+    }
+    if (len >= sizeof(payload)) {
+        ESP_LOGE(TAG, "Pump state is too long for its %u-byte buffer, not published",
+                 (unsigned)sizeof(payload));
+        return;
     }
 
     mqtt_publish(topic, payload, 0, true);
@@ -975,11 +1107,8 @@ void mqtt_publish_pump(const pool_state_t *current_state)
 
 void mqtt_publish_pump_energy(double energy_kwh)
 {
-    char device_id[32];
-    mqtt_get_device_id(device_id, sizeof(device_id));
-
-    char topic[128];
-    snprintf(topic, sizeof(topic), "pool/%s/pump/energy/state", device_id);
+    char topic[MQTT_TOPIC_MAX];
+    mqtt_topic(topic, sizeof(topic), "pump/energy/state");
 
     cJSON *root = cJSON_CreateObject();
     cJSON_AddNumberToObject(root, "energy_kwh", energy_kwh);
@@ -988,7 +1117,7 @@ void mqtt_publish_pump_energy(double energy_kwh)
 
     if (payload) {
         mqtt_publish(topic, payload, 0, true);
-        free(payload);
+        cJSON_free(payload);
     }
 }
 
@@ -1010,11 +1139,8 @@ void mqtt_publish_service_mode(const pool_state_t *current_state)
         s_discovery_published.service_mode = true;
     }
 
-    char device_id[32];
-    mqtt_get_device_id(device_id, sizeof(device_id));
-
-    char topic[128];
-    snprintf(topic, sizeof(topic), "pool/%s/service_mode/state", device_id);
+    char topic[MQTT_TOPIC_MAX];
+    mqtt_topic(topic, sizeof(topic), "service_mode/state");
 
     const char *payload = current_state->service_mode ? "ON" : "OFF";
     mqtt_publish(topic, payload, 0, true);
@@ -1024,6 +1150,35 @@ void mqtt_publish_service_mode(const pool_state_t *current_state)
     s_last_published_state.service_mode_valid = current_state->service_mode_valid;
 
     ESP_LOGI(TAG, "Published service mode: %s", payload);
+}
+
+// ======================================================
+// Safety Backwash Publishing
+// ======================================================
+
+void mqtt_publish_backwash(const pool_state_t *current_state)
+{
+    if (s_last_published_state.backwash_valid == current_state->backwash_valid &&
+        s_last_published_state.backwash_active == current_state->backwash_active) {
+        return;  // No change, skip publish
+    }
+
+    // Publish discovery once the chlorinator has been heard
+    if (current_state->backwash_valid && !s_discovery_published.backwash) {
+        mqtt_publish_backwash_discovery_single();
+        s_discovery_published.backwash = true;
+    }
+
+    char topic[MQTT_TOPIC_MAX];
+    mqtt_topic(topic, sizeof(topic), "backwash/state");
+
+    const char *payload = current_state->backwash_active ? "ON" : "OFF";
+    mqtt_publish(topic, payload, 0, true);
+
+    s_last_published_state.backwash_active = current_state->backwash_active;
+    s_last_published_state.backwash_valid = current_state->backwash_valid;
+
+    ESP_LOGI(TAG, "Published Safety Backwash: %s", payload);
 }
 
 // ======================================================
@@ -1064,11 +1219,8 @@ void mqtt_publish_valve(const pool_state_t *current_state, uint8_t valve_num)
         return;  // No change, skip publish
     }
 
-    char device_id[32];
-    mqtt_get_device_id(device_id, sizeof(device_id));
-
-    char topic[128];
-    snprintf(topic, sizeof(topic), "pool/%s/valve/%d/state", device_id, valve_num);
+    char topic[MQTT_TOPIC_MAX];
+    mqtt_topic(topic, sizeof(topic), "valve/%d/state", valve_num);
 
     const char *state_name = off_auto_on_name(valve->state);
 
@@ -1088,7 +1240,7 @@ void mqtt_publish_valve(const pool_state_t *current_state, uint8_t valve_num)
 
     if (payload) {
         mqtt_publish(topic, payload, 0, true);
-        free(payload);
+        cJSON_free(payload);
     }
 
     // Update last published state
@@ -1173,11 +1325,8 @@ void mqtt_publish_favourite(const pool_state_t *state)
         return;
     }
 
-    char device_id[32];
-    mqtt_get_device_id(device_id, sizeof(device_id));
-
-    char topic[128];
-    snprintf(topic, sizeof(topic), "pool/%s/favourite/state", device_id);
+    char topic[MQTT_TOPIC_MAX];
+    mqtt_topic(topic, sizeof(topic), "favourite/state");
 
     char fallback[32];
     const char *name = get_favourite_option_name(state, state->active_favourite,

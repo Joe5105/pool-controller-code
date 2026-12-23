@@ -3,7 +3,19 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "esp_err.h"
 #include "pool_state.h"
+
+// Publishers skip what they last sent, and only send an entity's discovery
+// once. A publish is dropped while MQTT is down, so after each (re)connect
+// the bus task calls mqtt_publish_resync(), which forgets what was sent and
+// republishes discovery and state for everything in `current_state`. Returns
+// at once when there has been no connect since the last call. Bus task only.
+void mqtt_publish_resync(const pool_state_t *current_state);
+
+// Forget everything published, so each publisher's next call sends its
+// discovery and state again.
+void mqtt_publish_forget(void);
 
 // Publish a heater's pool/spa setpoints and temperature scale to
 // `pool/<id>/heater/<index>/setpoints/state` (index 0-based). Triggers the
@@ -18,6 +30,12 @@ void mqtt_publish_temperature_reading(const pool_state_t *current_state, int dev
 
 // Publish heater state from pool state (index 0-based)
 void mqtt_publish_heater(const pool_state_t *current_state, int index);
+
+// Publish whether the heater's output is energised (heating_valid) to
+// pool/<id>/heater/<index>/action/state, as {"action": HEATER_ACTION_HEATING
+// or _IDLE}.
+// Triggers the Heater <n> Action sensor's discovery lazily on first publish.
+void mqtt_publish_heater_heating(const pool_state_t *current_state, int index);
 
 // Publish gas heater detailed status (status, water_flow, locked_out, burner) as JSON
 // to pool/<id>/heater/<index>/gas_status/state. Called only when gas_heater_valid is set.
@@ -54,6 +72,16 @@ void mqtt_publish_system_power(void);
 // pool/<id>/system/energy/state. Called by channel_energy's accumulator task.
 void mqtt_publish_system_energy(double energy_kwh);
 
+// Publish the device's WiFi signal (dBm), free heap and minimum free heap
+// since boot (bytes) to pool/<id>/system/diagnostics/state. Called by the
+// device_diagnostics task.
+void mqtt_publish_device_diagnostics(int rssi, uint32_t free_heap, uint32_t min_free_heap);
+
+// Publish the boot time, an ISO 8601 timestamp, to
+// pool/<id>/system/last_boot/state (retained). Called by the device_diagnostics
+// task once per MQTT connection, once NTP has set the clock.
+esp_err_t mqtt_publish_last_boot(const char *iso_timestamp);
+
 // Publish light zone state (1-4) from pool state
 void mqtt_publish_light(const pool_state_t *current_state, uint8_t zone);
 
@@ -78,5 +106,8 @@ void mqtt_publish_favourite(const pool_state_t *state);
 
 // Publish controller service mode (ON/OFF) from pool state
 void mqtt_publish_service_mode(const pool_state_t *current_state);
+
+// Publish the VX 11S v3 chlorinator's Safety Backwash state (ON/OFF) from pool state
+void mqtt_publish_backwash(const pool_state_t *current_state);
 
 #endif // MQTT_PUBLISH_H

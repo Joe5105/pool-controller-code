@@ -2,6 +2,7 @@
 #include "framing.h"
 #include "config.h"
 #include "web_log.h"
+#include "nvs_settings.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -16,6 +17,9 @@
 
 static const char *TAG = "TCP_BRIDGE";
 
+#define TCP_BRIDGE_NVS_NAMESPACE   "tcp_bridge"
+#define TCP_BRIDGE_NVS_KEY_ENABLED "enabled"
+
 // The buffer-overflow recovery path below re-adds the just-read chunk into a
 // freshly reset framing buffer and ignores the return value, which is only
 // safe because a single UART read can never itself exceed the framing
@@ -24,11 +28,6 @@ static const char *TAG = "TCP_BRIDGE";
 _Static_assert(TCP_UART_BUFFER_SIZE <= BUS_MESSAGE_MAX_SIZE,
                "TCP_UART_BUFFER_SIZE must not exceed BUS_MESSAGE_MAX_SIZE, or the "
                "post-overflow re-add of a UART chunk in the bridge task can fail");
-
-// Loopback tracking for TX echo detection
-static uint8_t s_last_tx_msg[BUS_MESSAGE_MAX_SIZE];
-static int s_last_tx_len = 0;
-static TickType_t s_last_tx_time = 0;
 
 // Bridge configuration (copied from user config)
 static tcp_bridge_config_t s_config = {0};
@@ -46,9 +45,9 @@ static SemaphoreHandle_t s_log_mutex = NULL;
 // Original vprintf function
 static vprintf_like_t s_original_vprintf = NULL;
 
-// Stop coordination
-static volatile bool s_stop_requested = false;
-static SemaphoreHandle_t s_stopped_sem = NULL;
+// Written from the httpd task (tcp_bridge_set_enabled), read by the bridge
+// task each loop. An aligned bool is read and written atomically on this core.
+static volatile bool s_enabled = TCP_BRIDGE_DEFAULT_ON;
 
 /**
  * Send data to the TCP client under the client mutex.
@@ -166,6 +165,45 @@ static void tcp_bridge_close_client(int *client_sock, int *line_pos)
 
 
 /**
+ * Open the non-blocking listening socket on the configured port. One attempt;
+ * returns the socket, or -1 (logged) for the caller to retry later.
+ */
+static int open_listen_socket(void)
+{
+    struct sockaddr_in listen_addr = {0};
+    listen_addr.sin_family = AF_INET;
+    listen_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    listen_addr.sin_port = htons(s_config.port);
+
+    int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+    if (sock < 0) {
+        ESP_LOGE(TAG, "Unable to create socket: errno %d", errno);
+        return -1;
+    }
+
+    int opt = 1;
+    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    if (bind(sock, (struct sockaddr *)&listen_addr, sizeof(listen_addr)) < 0) {
+        ESP_LOGE(TAG, "Socket unable to bind: errno %d", errno);
+        close(sock);
+        return -1;
+    }
+
+    if (listen(sock, 1) < 0) {
+        ESP_LOGE(TAG, "Error during listen: errno %d", errno);
+        close(sock);
+        return -1;
+    }
+
+    int flags = fcntl(sock, F_GETFL, 0);
+    fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+
+    ESP_LOGI(TAG, "TCP bridge listening on port %d", s_config.port);
+    return sock;
+}
+
+/**
  * TCP server task implementation
  */
 static void tcp_bridge_task(void *pvParameters)
@@ -179,52 +217,30 @@ static void tcp_bridge_task(void *pvParameters)
     uint8_t tcp_buf[TCP_BUFFER_SIZE];
     char line_buf[TCP_LINE_BUFFER_SIZE];
     int line_pos = 0;
-
-    // Create listening socket
-    while (listen_sock < 0) {
-        struct sockaddr_in listen_addr = {0};
-        listen_addr.sin_family = AF_INET;
-        listen_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-        listen_addr.sin_port = htons(s_config.port);
-
-        listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
-        if (listen_sock < 0) {
-            ESP_LOGE(TAG, "Unable to create socket: errno %d", errno);
-            vTaskDelay(pdMS_TO_TICKS(TASK_DELAY_MS));
-            continue;
-        }
-
-        int opt = 1;
-        setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-        if (bind(listen_sock, (struct sockaddr *)&listen_addr,
-                 sizeof(listen_addr)) < 0) {
-            ESP_LOGE(TAG, "Socket unable to bind: errno %d", errno);
-            close(listen_sock);
-            listen_sock = -1;
-            vTaskDelay(pdMS_TO_TICKS(TASK_DELAY_MS));
-            continue;
-        }
-
-        if (listen(listen_sock, 1) < 0) {
-            ESP_LOGE(TAG, "Error during listen: errno %d", errno);
-            close(listen_sock);
-            listen_sock = -1;
-            vTaskDelay(pdMS_TO_TICKS(TASK_DELAY_MS));
-            continue;
-        }
-
-        // Make listening socket non-blocking
-        int flags = fcntl(listen_sock, F_GETFL, 0);
-        fcntl(listen_sock, F_SETFL, flags | O_NONBLOCK);
-
-        ESP_LOGI(TAG, "TCP bridge listening on port %d", s_config.port);
-    }
+    TickType_t listen_retry_at = 0;
 
     // Main loop - always reads UART, optionally bridges to TCP client
-    while (!s_stop_requested) {
+    for (;;) {
+        // Open or close the listener to follow the enabled setting. A failed
+        // open is retried later rather than waited on: this task also reads
+        // the bus, which must never stall.
+        if (s_enabled) {
+            if (listen_sock < 0 &&
+                (int32_t)(xTaskGetTickCount() - listen_retry_at) >= 0) {
+                listen_sock = open_listen_socket();
+                if (listen_sock < 0) {
+                    listen_retry_at = xTaskGetTickCount() + pdMS_TO_TICKS(TASK_DELAY_MS);
+                }
+            }
+        } else if (listen_sock >= 0) {
+            tcp_bridge_close_client(&client_sock, &line_pos);
+            close(listen_sock);
+            listen_sock = -1;
+            ESP_LOGI(TAG, "TCP server disabled, stopped listening");
+        }
+
         // Check for new client connection (non-blocking)
-        if (client_sock < 0) {
+        if (client_sock < 0 && listen_sock >= 0) {
             struct sockaddr_in client_addr = {0};
             socklen_t addr_len = sizeof(client_addr);
             client_sock = accept(listen_sock,
@@ -286,7 +302,7 @@ static void tcp_bridge_task(void *pvParameters)
                 // Hand the unparseable buffer contents to the resync callback
                 // (for unknown_buffer capture) before discarding them.
                 if (s_config.on_resync) {
-                    s_config.on_resync(TCP_BRIDGE_RESYNC_BUFFER_OVERFLOW,
+                    s_config.on_resync(FRAMING_BUFFER_OVERFLOW,
                                        s_framing_buffer.buffer, s_framing_buffer.len);
                 }
                 framing_init(&s_framing_buffer);
@@ -299,47 +315,16 @@ static void tcp_bridge_task(void *pvParameters)
             framing_result_t result;
             while ((result = framing_process_next(&s_framing_buffer, frame, &frame_len)) != FRAMING_NEED_MORE_DATA) {
                 if (result == FRAMING_FRAME_READY) {
-                    bool is_loopback = false;
-                    if (s_last_tx_len > 0 && frame_len == s_last_tx_len) {
-                        TickType_t time_since_tx = xTaskGetTickCount() - s_last_tx_time;
-                        if (time_since_tx < pdMS_TO_TICKS(LOOPBACK_DETECTION_MS)) {
-                            if (memcmp(frame, s_last_tx_msg, frame_len) == 0) {
-                                is_loopback = true;
-                                char hexLine[3 * BUS_MESSAGE_MAX_SIZE + 1];
-                                framing_format_hex(frame, frame_len, hexLine, sizeof(hexLine));
-                                ESP_LOGI(TAG, "RX LOOPBACK (our TX echoed): %s", hexLine);
-                                s_last_tx_len = 0;
-                            }
-                        }
-                    }
-
                     // The client sees the frame via the decoder's "RX MSG" log
                     // line (mirrored over TCP), so it is not sent bare as well.
-                    if (!is_loopback) {
-                        s_config.decode_message(frame, frame_len);
-                    }
+                    // A frame the client sent comes back as its bus echo and
+                    // is decoded here like any other.
+                    s_config.decode_message(frame, frame_len);
                 } else if (s_config.on_resync) {
-                    // Map each framing failure to its own resync category so the
-                    // status page can show a per-type breakdown. The framing layer
-                    // hands back the bytes that triggered every resync (frame/
-                    // frame_len), so all types are capturable in the unknown buffer.
-                    switch (result) {
-                        case FRAMING_NO_START_BYTE:
-                            s_config.on_resync(TCP_BRIDGE_RESYNC_NO_START, frame, frame_len); break;
-                        case FRAMING_BAD_HEADER_CHECKSUM:
-                            s_config.on_resync(TCP_BRIDGE_RESYNC_BAD_HEADER_CHECKSUM, frame, frame_len); break;
-                        case FRAMING_BAD_FRAME_TYPE:
-                            s_config.on_resync(TCP_BRIDGE_RESYNC_BAD_FRAME_TYPE, frame, frame_len); break;
-                        case FRAMING_BAD_LENGTH:
-                            s_config.on_resync(TCP_BRIDGE_RESYNC_BAD_LENGTH, frame, frame_len); break;
-                        case FRAMING_BAD_END_BYTE:
-                            s_config.on_resync(TCP_BRIDGE_RESYNC_BAD_END, frame, frame_len); break;
-                        case FRAMING_BAD_DATA_CHECKSUM:
-                            s_config.on_resync(TCP_BRIDGE_RESYNC_BAD_DATA_CHECKSUM, frame, frame_len); break;
-                        default:
-                            // FRAMING_NEED_MORE_DATA / FRAMING_FRAME_READY handled above
-                            break;
-                    }
+                    // The framing layer hands back the bytes that triggered
+                    // every resync (frame/frame_len), so all of them can be
+                    // captured in the unknown buffer
+                    s_config.on_resync(result, frame, frame_len);
                 }
             }
         }
@@ -366,48 +351,15 @@ static void tcp_bridge_task(void *pvParameters)
                         if (line_pos > 0) {
                             line_buf[line_pos] = '\0';
 
-                            // Parse hex string for loopback tracking (before sending)
-                            s_last_tx_len = 0;
-                            const char *p = line_buf;
-                            while (*p != '\0' && s_last_tx_len < (int)sizeof(s_last_tx_msg)) {
-                                // Skip whitespace
-                                while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-                                if (*p == '\0') break;
-
-                                // Parse two hex digits
-                                if (p[0] && p[1]) {
-                                    char hex_byte[3] = {p[0], p[1], 0};
-                                    unsigned long val = strtoul(hex_byte, NULL, 16);
-                                    s_last_tx_msg[s_last_tx_len++] = (uint8_t)val;
-                                    p += 2;
-                                } else {
-                                    break;
-                                }
-                            }
-
-                            // Store timestamp for loopback verification
-                            s_last_tx_time = xTaskGetTickCount();
-
                             // Parse and send the hex string
                             int sent = s_config.uart_write(line_buf);
                             bool client_kept = true;
                             if (sent > 0) {
                                 const char *ok_msg = "OK - sent\r\n";
                                 client_kept = send_to_client(client_sock, ok_msg, strlen(ok_msg));
-
-                                // Decode the sent message (will be logged via custom vprintf)
-                                if (s_config.decode_message && s_last_tx_len > 0) {
-                                    s_config.decode_message(s_last_tx_msg, s_last_tx_len);
-                                }
-
-                                // Flash TX LED if callback provided
-                                if (s_config.led_flash_tx) {
-                                    s_config.led_flash_tx();
-                                }
                             } else {
                                 const char *err_msg = "ERROR - invalid hex string or bus send failed\r\n";
                                 client_kept = send_to_client(client_sock, err_msg, strlen(err_msg));
-                                s_last_tx_len = 0;  // Clear on error
                             }
 
                             line_pos = 0;  // Reset for next line
@@ -451,21 +403,28 @@ static void tcp_bridge_task(void *pvParameters)
 
         vTaskDelay(pdMS_TO_TICKS(1));
     }
+}
 
-    // Cleanup on graceful stop
-    tcp_bridge_set_log_client(-1);
-    if (client_sock >= 0) {
-        shutdown(client_sock, SHUT_RDWR);
-        close(client_sock);
+void tcp_bridge_init(void)
+{
+    uint8_t stored;
+    s_enabled = TCP_BRIDGE_DEFAULT_ON;
+    if (nvs_settings_get_u8(TCP_BRIDGE_NVS_NAMESPACE, TCP_BRIDGE_NVS_KEY_ENABLED, &stored)) {
+        s_enabled = (stored != 0);
     }
-    if (listen_sock >= 0) {
-        close(listen_sock);
-    }
-    s_bridge_task_handle = NULL;
-    if (s_stopped_sem) {
-        xSemaphoreGive(s_stopped_sem);
-    }
-    vTaskDelete(NULL);
+    ESP_LOGI(TAG, "TCP server %s", s_enabled ? "enabled" : "disabled");
+}
+
+bool tcp_bridge_get_enabled(void)
+{
+    return s_enabled;
+}
+
+void tcp_bridge_set_enabled(bool enabled)
+{
+    s_enabled = enabled;
+    ESP_LOGI(TAG, "TCP server %s", enabled ? "enabled" : "disabled");
+    nvs_settings_set_u8(TCP_BRIDGE_NVS_NAMESPACE, TCP_BRIDGE_NVS_KEY_ENABLED, enabled ? 1 : 0);
 }
 
 esp_err_t tcp_bridge_start(const tcp_bridge_config_t *config)
@@ -490,14 +449,6 @@ esp_err_t tcp_bridge_start(const tcp_bridge_config_t *config)
 
     // Initialize framing buffer
     framing_init(&s_framing_buffer);
-
-    // Create stop semaphore and reset flag
-    s_stop_requested = false;
-    s_stopped_sem = xSemaphoreCreateBinary();
-    if (!s_stopped_sem) {
-        ESP_LOGE(TAG, "Failed to create stopped semaphore");
-        return ESP_ERR_NO_MEM;
-    }
 
     // Initialize log forwarding
     if (!s_log_mutex) {
@@ -529,42 +480,5 @@ esp_err_t tcp_bridge_start(const tcp_bridge_config_t *config)
     }
 
     ESP_LOGI(TAG, "TCP bridge started successfully");
-    return ESP_OK;
-}
-
-esp_err_t tcp_bridge_stop(void)
-{
-    if (s_bridge_task_handle == NULL) {
-        ESP_LOGW(TAG, "TCP bridge not running");
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    // Signal the task to exit and wait for it to finish
-    s_stop_requested = true;
-    if (s_stopped_sem) {
-        if (xSemaphoreTake(s_stopped_sem, pdMS_TO_TICKS(3000)) != pdTRUE) {
-            ESP_LOGW(TAG, "TCP bridge task did not exit cleanly, forcing delete");
-            if (s_bridge_task_handle != NULL) {
-                vTaskDelete(s_bridge_task_handle);
-                s_bridge_task_handle = NULL;
-            }
-        }
-        vSemaphoreDelete(s_stopped_sem);
-        s_stopped_sem = NULL;
-    }
-    s_stop_requested = false;
-
-    // Restore original vprintf and clean up log mutex — safe now that the task has exited
-    // and can no longer be inside tcp_bridge_vprintf holding s_log_mutex
-    if (s_original_vprintf) {
-        esp_log_set_vprintf(s_original_vprintf);
-        s_original_vprintf = NULL;
-    }
-    if (s_log_mutex) {
-        vSemaphoreDelete(s_log_mutex);
-        s_log_mutex = NULL;
-    }
-
-    ESP_LOGI(TAG, "TCP bridge stopped");
     return ESP_OK;
 }

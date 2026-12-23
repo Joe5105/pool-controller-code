@@ -1,6 +1,7 @@
 #include "firmware_update.h"
 #include "config.h"
 #include "mqtt_poolclient.h"
+#include "mqtt_topic.h"
 #include "usage_report.h"
 #include "wifi_provisioning.h"
 
@@ -127,11 +128,8 @@ void firmware_update_publish_mqtt_state(void)
     fw_update_status_t st;
     firmware_update_get_status(&st);
 
-    char device_id[32];
-    mqtt_get_device_id(device_id, sizeof(device_id));
-
-    char topic[96];
-    snprintf(topic, sizeof(topic), "pool/%s/update/state", device_id);
+    char topic[MQTT_TOPIC_MAX];
+    mqtt_topic(topic, sizeof(topic), "update/state");
 
     // Home Assistant "update" platform reads installed_version/latest_version
     // and (optionally) in_progress/update_percentage from a JSON state payload.
@@ -539,7 +537,7 @@ esp_err_t firmware_update_start_install(const char *tag)
     ESP_LOGI(TAG, "Installing release %s", s_install_tag);
 
     // install_task owns s_op_lock from here and releases it (or reboots).
-    if (xTaskCreate(install_task, "fw_ota", FW_UPDATE_TASK_STACK, NULL, 4, NULL) != pdPASS) {
+    if (xTaskCreate(install_task, "fw_ota", FW_UPDATE_TASK_STACK, NULL, FW_UPDATE_INSTALL_TASK_PRIORITY, NULL) != pdPASS) {
         status_set_error("Could not start update task");
         xSemaphoreGive(s_op_lock);
         return ESP_FAIL;
@@ -671,7 +669,7 @@ void firmware_update_init(void)
     status_init();
     load_auto_check();
 
-    if (xTaskCreate(check_task, "fw_check", FW_UPDATE_TASK_STACK, NULL, 3, &s_check_task) != pdPASS) {
+    if (xTaskCreate(check_task, "fw_check", FW_UPDATE_TASK_STACK, NULL, FW_UPDATE_CHECK_TASK_PRIORITY, &s_check_task) != pdPASS) {
         ESP_LOGE(TAG, "Failed to start firmware check task");
     } else {
         ESP_LOGI(TAG, "Firmware update checker started (installed %s, automatic checks %s)",

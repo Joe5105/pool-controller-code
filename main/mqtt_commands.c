@@ -5,12 +5,18 @@
 #include "mqtt_publish.h"
 #include "pool_state.h"
 #include "bus.h"
+#include "framing.h"
 #include "register_requester.h"
 #include "channel_power.h"
+#include "mqtt_topic.h"
+#include "mqtt_discovery.h"
+#include "firmware_update.h"
+#include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_log.h"
 #include <string.h>
 #include <stdlib.h>
-#include <ctype.h>
 #include <inttypes.h>
 
 static const char *TAG = "MQTT_COMMANDS";
@@ -19,15 +25,18 @@ static const char *TAG = "MQTT_COMMANDS";
 // UART Command Helpers
 // ======================================================
 
-// Send a command frame to the pool bus, filling in its header checksum
-// (byte 9, the sum of bytes 0-8) so callers can leave it 0x00
-static void send_uart_command(uint8_t *data, size_t len)
-{
-    uint8_t hdr_ck = 0;
-    for (int i = 0; i < 9; i++) hdr_ck += data[i];
-    data[9] = hdr_ck;
+// Largest payload any command here carries (a register write: register,
+// slot, value). Keeps the frame buffer small: some of these handlers run on
+// tasks with little stack.
+#define COMMAND_PAYLOAD_MAX 3
 
-    if (bus_send_bytes(data, len) < 0) {
+// Send a command frame from this firmware to `dst`. A NULL payload sends a
+// frame with no data (see framing_build).
+static void send_command(uint16_t dst, uint8_t cmd, const uint8_t *payload, int n)
+{
+    uint8_t frame[FRAMING_MIN_DATA_LEN + COMMAND_PAYLOAD_MAX];
+    int len = framing_build(dst, cmd, payload, n, frame, sizeof(frame));
+    if (len < 0 || bus_send_bytes(frame, len) < 0) {
         ESP_LOGE(TAG, "Failed to send UART command");
     }
 }
@@ -42,28 +51,11 @@ static void handle_channel_command(int channel_id, const char *payload, int payl
 
     uint8_t channel_idx = channel_id - 1;
 
-    if (channel_idx >= MAX_CHANNELS) {
-        ESP_LOGE(TAG, "Channel %d out of range", channel_id);
-        return;
-    }
-
-    // Build toggle command
-    // Pattern: 02 AC 1D FF FF 80 00 10 0D 66 [CHANNEL_IDX] [CHECKSUM] 03
-    // Checksum = channel_idx (only data byte)
-    uint8_t cmd[] = {
-        0x02,       // START
-        SELF_DEVICE_ID_HI, SELF_DEVICE_ID_LO,   // SOURCE: this firmware (Pool Controller ESP32)
-        0xFF, 0xFF, // DEST: Broadcast
-        0x80, 0x00, // CONTROL
-        0x10, 0x0D, // CMD, LEN
-        0x00,       // HDR checksum, filled in by send_uart_command
-        channel_idx,       // Channel index (0-based)
-        channel_idx,       // Checksum (= channel index)
-        0x03               // END
-    };
+    // CMD 0x10 Channel Toggle broadcast: [channel index, 0-based]
+    const uint8_t data[] = {channel_idx};
 
     ESP_LOGI(TAG, "Toggling channel %d", channel_id);
-    send_uart_command(cmd, sizeof(cmd));
+    send_command(ADDR_BROADCAST, 0x10, data, sizeof(data));
 }
 
 // Set a channel directly to a named state via CMD 0x0F, rather than stepping
@@ -85,23 +77,12 @@ static void handle_channel_mode_command(int channel_id, const char *payload, int
         return;
     }
 
-    // Pattern: 02 [SRC_HI] [SRC_LO] 00 50 80 00 0F 0E [HDR_CK] [CHANNEL] [STATE] [DATA_CK] 03
-    // Channel is 1-based here, unlike the toggle command's 0-based index.
-    uint8_t cmd[] = {
-        0x02,             // START
-        SELF_DEVICE_ID_HI, SELF_DEVICE_ID_LO,   // SOURCE: this firmware (Pool Controller ESP32)
-        0x00, 0x50,       // DEST: Touchscreen
-        0x80, 0x00,       // CONTROL
-        0x0F, 0x0E,       // CMD, LEN
-        0x00,             // HDR checksum, filled in by send_uart_command
-        (uint8_t)channel_id,
-        (uint8_t)state,
-        (uint8_t)(channel_id + state),  // Data checksum
-        0x03              // END
-    };
+    // CMD 0x0F Set Channel State to the Touchscreen: [channel, state]. The
+    // channel is 1-based here, unlike the toggle command's 0-based index.
+    const uint8_t data[] = {(uint8_t)channel_id, (uint8_t)state};
 
     ESP_LOGI(TAG, "Setting channel %d to %s (0x%02X)", channel_id, CHANNEL_STATE_NAMES[state], state);
-    send_uart_command(cmd, sizeof(cmd));
+    send_command(ADDR_TOUCHSCREEN, 0x0F, data, sizeof(data));
 }
 
 // Parse a wattage payload (a plain decimal integer, as HA's number entity
@@ -159,7 +140,7 @@ static void handle_channel_power_command(int channel_id, const char *payload, in
 // channel. Local-only config like the per-channel estimate, so no bus write
 // and no read-back; persist and republish immediately. Needs no pool state,
 // hence no mutex.
-static void handle_system_power_command(const char *payload, int payload_len)
+static void handle_system_power_command(int index, const char *payload, int payload_len)
 {
     uint16_t watts;
     if (!parse_watts_payload(payload, payload_len, &watts)) {
@@ -191,27 +172,11 @@ static void handle_light_command(int zone, const char *payload, int payload_len)
 
     uint8_t reg_id = REG_ID_LIGHT_ZONE_STATE_0 + (zone - 1);
 
-    // Build UART command
-    // Pattern: 02 AC 1D FF FF 80 00 3A 0F 92 [REG_ID] 01 [STATE] [CHECKSUM] 03
-    uint8_t cmd[] = {
-        0x02,       // START
-        SELF_DEVICE_ID_HI, SELF_DEVICE_ID_LO,   // SOURCE: this firmware (Pool Controller ESP32)
-        0xFF, 0xFF, // DEST: Broadcast
-        0x80, 0x00, // CONTROL
-        0x3A, 0x0F, // CMD, LEN
-        0x00,       // HDR checksum, filled in by send_uart_command
-        reg_id,     // Register ID (light zone)
-        0x01,       // Slot ID (state)
-        state,      // State value (OFF/AUTO/ON)
-        0x00,       // Checksum (calculated below)
-        0x03        // END
-    };
-
-    // Calculate checksum (sum of bytes 10-12)
-    cmd[13] = (reg_id + 0x01 + state) & 0xFF;
+    // CMD 0x3A Register Write broadcast: [light zone register, slot 1, state]
+    const uint8_t data[] = {reg_id, 0x01, state};
 
     ESP_LOGI(TAG, "Sending light zone %d %s command", zone, off_auto_on_name(state));
-    send_uart_command(cmd, sizeof(cmd));
+    send_command(ADDR_BROADCAST, FRAMING_CMD_REGISTER_WRITE, data, sizeof(data));
 }
 
 static void handle_light_color_command(int zone, const char *payload, int payload_len)
@@ -235,58 +200,30 @@ static void handle_light_color_command(int zone, const char *payload, int payloa
 
     uint8_t reg_id = REG_ID_LIGHT_ZONE_COLOR_0 + (zone - 1);
 
-    // Build UART command
-    // Pattern: 02 AC 1D FF FF 80 00 3A 0F 92 [REG_ID] 01 [COLOR] [CHECKSUM] 03
-    uint8_t cmd[] = {
-        0x02,       // START
-        SELF_DEVICE_ID_HI, SELF_DEVICE_ID_LO,   // SOURCE: this firmware (Pool Controller ESP32)
-        0xFF, 0xFF, // DEST: Broadcast
-        0x80, 0x00, // CONTROL
-        0x3A, 0x0F, // CMD, LEN
-        0x00,       // HDR checksum, filled in by send_uart_command
-        reg_id,     // Register ID (light zone color)
-        0x01,       // Slot ID
-        color,      // Color code (shared color table)
-        0x00,       // Checksum (calculated below)
-        0x03        // END
-    };
-
-    // Calculate checksum (sum of bytes 10-12)
-    cmd[13] = (reg_id + 0x01 + color) & 0xFF;
+    // CMD 0x3A Register Write broadcast: [light color register, slot 1, color code]
+    const uint8_t data[] = {reg_id, 0x01, color};
 
     ESP_LOGI(TAG, "Sending light zone %d color %s (0x%02X) command", zone,
              LIGHTING_COLOR_NAMES[color], color);
-    send_uart_command(cmd, sizeof(cmd));
+    send_command(ADDR_BROADCAST, FRAMING_CMD_REGISTER_WRITE, data, sizeof(data));
 }
 
-static void handle_light_resync_command(int zone)
+static void handle_light_resync_command(int zone, const char *payload, int payload_len)
 {
     uint8_t zone_idx = zone - 1;
 
-    // Build CMD 0x3C Light Resync broadcast
-    // Pattern: 02 AC 1D FF FF 80 00 3C 0D 92 [ZONE_IDX] [CHECKSUM] 03
-    // Checksum = zone_idx (only data byte)
-    uint8_t cmd[] = {
-        0x02,       // START
-        SELF_DEVICE_ID_HI, SELF_DEVICE_ID_LO,   // SOURCE: this firmware (Pool Controller ESP32)
-        0xFF, 0xFF, // DEST: Broadcast
-        0x80, 0x00, // CONTROL
-        0x3C, 0x0D, // CMD, LEN
-        0x00,       // HDR checksum, filled in by send_uart_command
-        zone_idx,   // Zone index (0-based)
-        zone_idx,   // Checksum (= zone index)
-        0x03        // END
-    };
+    // CMD 0x3C Light Resync broadcast: [zone index, 0-based]
+    const uint8_t data[] = {zone_idx};
 
     ESP_LOGI(TAG, "Sending light zone %d resync command", zone);
-    send_uart_command(cmd, sizeof(cmd));
+    send_command(ADDR_BROADCAST, 0x3C, data, sizeof(data));
 }
 
 // ======================================================
 // Heater Control
 // ======================================================
 
-static void handle_heater_command(const char *payload, int payload_len, int index)
+static void handle_heater_command(int index, const char *payload, int payload_len)
 {
     ESP_LOGI(TAG, "Heater %d command: %.*s", index + 1, payload_len, payload);
 
@@ -309,32 +246,18 @@ static void handle_heater_command(const char *payload, int payload_len, int inde
     }
     uint8_t state = (parsed == CHANNEL_STATE_ON) ? 0x01 : 0x00;
 
-    // Build UART command
-    // Pattern: 02 AC 1D FF FF 80 00 3A 0F 92 [REG] 00 [STATE] [CHECKSUM] 03
-    // Checksum = reg + 0x00 + state
-    uint8_t cmd[] = {
-        0x02,             // START
-        SELF_DEVICE_ID_HI, SELF_DEVICE_ID_LO,   // SOURCE: this firmware (Pool Controller ESP32)
-        0xFF, 0xFF,       // DEST: Broadcast
-        0x80, 0x00,       // CONTROL
-        0x3A, 0x0F,       // CMD, LEN
-        0x00,             // HDR checksum, filled in by send_uart_command
-        reg,              // Register ID (heater state)
-        0x00,             // Slot
-        state,            // State (0x00=Off, 0x01=On)
-        (reg + 0x00 + state) & 0xFF, // Checksum
-        0x03              // END
-    };
+    // CMD 0x3A Register Write broadcast: [heater state register, slot 0, state]
+    const uint8_t data[] = {reg, 0x00, state};
 
     ESP_LOGI(TAG, "Sending heater %d %s command", index + 1, state ? "ON" : "OFF");
-    send_uart_command(cmd, sizeof(cmd));
+    send_command(ADDR_BROADCAST, FRAMING_CMD_REGISTER_WRITE, data, sizeof(data));
 }
 
 // ======================================================
 // Favourite Control
 // ======================================================
 
-static void handle_favourite_command(const char *payload, int payload_len)
+static void handle_favourite_command(int index, const char *payload, int payload_len)
 {
     ESP_LOGI(TAG, "Favourite command: %.*s", payload_len, payload);
 
@@ -384,30 +307,18 @@ static void handle_favourite_command(const char *payload, int payload_len)
         }
     }
 
-    // Build CMD 0x2A to Touchscreen (0x0050)
-    // Pattern: 02 AC 1D 00 50 80 00 2A 0D D2 [VALUE] [CHECKSUM] 03
-    // Checksum = value (only data byte)
-    uint8_t cmd[] = {
-        0x02,       // START
-        SELF_DEVICE_ID_HI, SELF_DEVICE_ID_LO,   // SOURCE: this firmware (Pool Controller ESP32)
-        0x00, 0x50, // DEST: Touchscreen
-        0x80, 0x00, // CONTROL
-        0x2A, 0x0D, // CMD, LEN
-        0x00,       // HDR checksum, filled in by send_uart_command
-        value,      // Favourite value
-        value,      // Checksum (= value)
-        0x03        // END
-    };
+    // CMD 0x2A Favourite to the Touchscreen: [favourite value]
+    const uint8_t data[] = {value};
 
     ESP_LOGI(TAG, "Sending favourite command 0x%02X", value);
-    send_uart_command(cmd, sizeof(cmd));
+    send_command(ADDR_TOUCHSCREEN, 0x2A, data, sizeof(data));
 }
 
 // ======================================================
 // Mode Control
 // ======================================================
 
-static void handle_mode_command(const char *payload, int payload_len)
+static void handle_mode_command(int index, const char *payload, int payload_len)
 {
     ESP_LOGI(TAG, "Mode command: %.*s", payload_len, payload);
 
@@ -440,21 +351,10 @@ static void handle_mode_command(const char *payload, int payload_len)
         return;
     }
 
-    // Build CMD 0x15 Mode Toggle broadcast, in the form with no data that the
+    // CMD 0x15 Mode Toggle broadcast, in the form with no data that the
     // Connect 8/10's Pool/Spa button sends
-    // Pattern: 02 AC 1D FF FF 00 00 15 0B E9 03
-    uint8_t cmd[] = {
-        0x02,       // START
-        SELF_DEVICE_ID_HI, SELF_DEVICE_ID_LO,   // SOURCE: this firmware (Pool Controller ESP32)
-        0xFF, 0xFF, // DEST: Broadcast
-        0x00, 0x00, // CONTROL: frame with no data
-        0x15, 0x0B, // CMD, LEN
-        0x00,       // HDR checksum, filled in by send_uart_command
-        0x03        // END
-    };
-
     ESP_LOGI(TAG, "Sending mode toggle, to switch to %s", mode_value == MODE_POOL ? "Pool" : "Spa");
-    send_uart_command(cmd, sizeof(cmd));
+    send_command(ADDR_BROADCAST, 0x15, NULL, 0);
 }
 
 // ======================================================
@@ -488,31 +388,14 @@ static void handle_temperature_command(bool is_pool, const char *payload, int pa
     }
     int32_t temp_c = (int32_t)temp_parsed;  // safe: range-checked above
 
-    // Build UART command
-    // Pattern: 02 AC 1D FF FF 80 00 19 0F 71 [TARGET] [TEMP_C] [TEMP_C] [CHECKSUM] 03
-    // TARGET: 0x01=Pool, 0x02=Spa
-    // Temperature byte is repeated as part of the message format
-    // Checksum = TARGET + TEMP_C + TEMP_C
+    // CMD 0x19 Temp Set broadcast: [target (0x01=Pool, 0x02=Spa), °C, °C].
+    // The temperature byte is repeated as part of the message format.
     uint8_t target = is_pool ? 0x01 : 0x02;
     uint8_t temp_byte = (uint8_t)temp_c;
-    uint8_t checksum = (target + temp_byte + temp_byte) & 0xFF;
-
-    uint8_t cmd[] = {
-        0x02,             // START
-        SELF_DEVICE_ID_HI, SELF_DEVICE_ID_LO,   // SOURCE: this firmware (Pool Controller ESP32)
-        0xFF, 0xFF,       // DEST: Broadcast
-        0x80, 0x00,       // CONTROL
-        0x19, 0x0F,       // CMD, LEN
-        0x00,             // HDR checksum, filled in by send_uart_command
-        target,           // Target (0x01=Pool, 0x02=Spa)
-        temp_byte,        // Temperature °C
-        temp_byte,        // Temperature °C (repeated)
-        checksum,         // Checksum
-        0x03              // END
-    };
+    const uint8_t data[] = {target, temp_byte, temp_byte};
 
     ESP_LOGI(TAG, "Setting %s setpoint to %" PRId32 "°C", is_pool ? "pool" : "spa", temp_c);
-    send_uart_command(cmd, sizeof(cmd));
+    send_command(ADDR_BROADCAST, 0x19, data, sizeof(data));
 
     // Read the setpoint back: on many installs nothing else republishes it, so
     // this is what carries the new value through to Home Assistant.
@@ -557,25 +440,65 @@ static void handle_heater_setpoint_command(int index, bool is_pool,
     uint8_t slot = 0x00;
     uint8_t val  = (uint8_t)temp_parsed;
 
-    // Pattern: 02 AC 1D FF FF 80 00 3A 0F 92 [REG] [SLOT] [VAL] [CHECKSUM] 03
-    uint8_t cmd[] = {
-        0x02,             // START
-        SELF_DEVICE_ID_HI, SELF_DEVICE_ID_LO,   // SOURCE: this firmware (Pool Controller ESP32)
-        0xFF, 0xFF,       // DEST: Broadcast
-        0x80, 0x00,       // CONTROL
-        0x3A, 0x0F,       // CMD, LEN (register write)
-        0x00,             // HDR checksum, filled in by send_uart_command
-        reg,              // Register ID
-        slot,             // Slot
-        val,              // Value °C
-        (reg + slot + val) & 0xFF, // Checksum
-        0x03              // END
-    };
+    // CMD 0x3A Register Write broadcast: [setpoint register, slot, °C]
+    const uint8_t data[] = {reg, slot, val};
 
     ESP_LOGI(TAG, "Setting Heater 2 %s setpoint to %ld°C", is_pool ? "pool" : "spa", temp_parsed);
-    send_uart_command(cmd, sizeof(cmd));
+    send_command(ADDR_BROADCAST, FRAMING_CMD_REGISTER_WRITE, data, sizeof(data));
 
     register_requester_read_back(reg, slot);
+}
+
+static void handle_heater_pool_setpoint_command(int index, const char *payload, int payload_len)
+{
+    handle_heater_setpoint_command(index, true, payload, payload_len);
+}
+
+static void handle_heater_spa_setpoint_command(int index, const char *payload, int payload_len)
+{
+    handle_heater_setpoint_command(index, false, payload, payload_len);
+}
+
+// ======================================================
+// Chlorinator Setpoints
+// ======================================================
+
+// pH or ORP setpoint request (CMD 0x1E). Nothing is read back: the
+// chlorinator reports the value it took in its next CMD 0x1D cycle (~60 s),
+// and that is what updates the state.
+bool chlorinator_setpoint_send(bool ph,const char *data,int len){
+    char buf[24],*end;
+    if(!data||len<=0||len>=(int)sizeof(buf)||memchr(data,0,len))return false;
+    memcpy(buf,data,len);buf[len]=0;
+    bool digit=false,dot=false;
+    for(int i=0;i<len;i++){if(buf[i]>='0'&&buf[i]<='9')digit=true;else if(buf[i]=='.'&&!dot)dot=true;else return false;}
+    if(!digit)return false;
+    double val=strtod(buf,&end)*(ph?10.0:1.0);
+    if(*end||!(val>=(ph?72:200)-0.000001&&val<=(ph?78:800)+0.000001))return false;
+    unsigned n=(unsigned)(val+0.5);
+    if(val-n>0.000001||n-val>0.000001||(!ph&&n%5))return false;
+    bool ready=false;
+    if(s_pool_state_mutex&&xSemaphoreTake(s_pool_state_mutex,pdMS_TO_TICKS(MUTEX_TIMEOUT_MS))==pdTRUE){
+        ready=!s_pool_state.service_mode&&(ph?s_pool_state.viron_ph_setpoint_seen:s_pool_state.viron_orp_setpoint_seen);
+        xSemaphoreGive(s_pool_state_mutex);
+    }
+    if(!ready)return false;
+    uint8_t cmd[]={0x02,SELF_DEVICE_ID_HI,SELF_DEVICE_ID_LO,0xff,0xff,0x80,0,0x1e,0x0f,0,ph?1:2,n&255,n>>8,0,3};
+    for(int i=0;i<9;i++)cmd[9]+=cmd[i];
+    cmd[13]=cmd[10]+cmd[11]+cmd[12];
+    return bus_send_bytes(cmd,sizeof(cmd))==sizeof(cmd);
+}
+static void handle_chlor_setpoint_command(uint8_t slot,const char *payload,int payload_len){
+    if(!chlorinator_setpoint_send(slot==CHLOR_SLOT_PH,payload,payload_len))ESP_LOGW(TAG,"Rejected chlorinator target");
+}
+static void handle_ph_setpoint_command(int index, const char *payload, int payload_len)
+{
+    handle_chlor_setpoint_command(CHLOR_SLOT_PH, payload, payload_len);
+}
+
+static void handle_orp_setpoint_command(int index, const char *payload, int payload_len)
+{
+    handle_chlor_setpoint_command(CHLOR_SLOT_ORP, payload, payload_len);
 }
 
 // ======================================================
@@ -593,201 +516,154 @@ static void handle_valve_command(int valve_num, const char *payload, int payload
     }
     uint8_t state = (uint8_t)parsed;
 
-    // Build UART command
-    // Pattern: 02 AC 1D FF FF 80 00 28 0E 7F [VALVE_IDX] [STATE] [CHECKSUM] 03
-    // Checksum = (valve_idx + state) & 0xFF
+    // CMD 0x28 Valve Control broadcast: [valve index (0-based), state (0=Off, 1=Auto, 2=On)]
     uint8_t valve_idx = valve_num - 1;
-    uint8_t cmd[] = {
-        0x02,       // START
-        SELF_DEVICE_ID_HI, SELF_DEVICE_ID_LO,   // SOURCE: this firmware (Pool Controller ESP32)
-        0xFF, 0xFF, // DEST: Broadcast
-        0x80, 0x00, // CONTROL
-        0x28, 0x0E, // CMD, LEN
-        0x00,       // HDR checksum, filled in by send_uart_command
-        valve_idx,         // Valve index (0-based)
-        state,             // Target state (0=Off, 1=Auto, 2=On)
-        (valve_idx + state) & 0xFF, // Data checksum
-        0x03               // END
-    };
+    const uint8_t data[] = {valve_idx, state};
 
     ESP_LOGI(TAG, "Setting valve %d to %s", valve_num, off_auto_on_name(state));
-    send_uart_command(cmd, sizeof(cmd));
+    send_command(ADDR_BROADCAST, 0x28, data, sizeof(data));
+}
+
+
+// ======================================================
+// Device Management
+// ======================================================
+
+static void handle_update_install_command(int index, const char *payload, int payload_len)
+{
+    ESP_LOGI(TAG, "Firmware install requested via MQTT");
+    firmware_update_start_install(NULL);  // HA update entity installs latest
+}
+
+static void handle_update_check_command(int index, const char *payload, int payload_len)
+{
+    ESP_LOGI(TAG, "Firmware update check requested via MQTT");
+    firmware_update_request_check();  // wakes the check task; runs async
+}
+
+static void handle_reboot_command(int index, const char *payload, int payload_len)
+{
+    ESP_LOGI(TAG, "Reboot requested via MQTT");
+    vTaskDelay(pdMS_TO_TICKS(TASK_DELAY_MS));  // let the log flush
+    esp_restart();
+}
+
+static void handle_ha_reset_command(int index, const char *payload, int payload_len)
+{
+    ESP_LOGW(TAG, "Home Assistant entity reset requested via MQTT");
+    mqtt_discovery_reset_start();
 }
 
 // ======================================================
-// Main Command Handler
+// Command Table
 // ======================================================
 
-// Shared MQTT/HTTP control. Only enable after receiving a real Viron 0x1D
-// setpoint, and never update local state from the requested value.
-bool chlorinator_setpoint_send(bool ph, const char *data, int len)
+typedef void (*command_handler_t)(int index, const char *payload, int payload_len);
+
+// One command topic, under "pool/<device id>/". A pattern holds at most one
+// %d, which takes each value from first to last: one subscription per value,
+// and the handler gets the matched value as its index. A pattern without a %d
+// has the range 0-0, and its handler gets index 0.
+typedef struct {
+    const char *pattern;
+    int first;
+    int last;
+    command_handler_t handler;
+} command_t;
+
+static const command_t COMMANDS[] = {
+    {"channel/%d/set",              1, MAX_CHANNELS,    handle_channel_command},
+    {"channel/%d/power/set",        1, MAX_CHANNELS,    handle_channel_power_command},
+    {"channel/%d/mode/set",         1, MAX_CHANNELS,    handle_channel_mode_command},
+    {"light/%d/set",                1, MAX_LIGHT_ZONES, handle_light_command},
+    {"light/%d/color/set",          1, MAX_LIGHT_ZONES, handle_light_color_command},
+    {"light/%d/resync",             1, MAX_LIGHT_ZONES, handle_light_resync_command},
+    {"heater/%d/set",               0, MAX_HEATERS - 1, handle_heater_command},
+    {"heater/%d/pool_setpoint/set", 0, MAX_HEATERS - 1, handle_heater_pool_setpoint_command},
+    {"heater/%d/spa_setpoint/set",  0, MAX_HEATERS - 1, handle_heater_spa_setpoint_command},
+    {"valve/%d/set",                1, MAX_VALVE_SLOTS, handle_valve_command},
+    {"chlorinator/ph_setpoint/set", 0, 0,               handle_ph_setpoint_command},
+    {"chlorinator/orp_setpoint/set",0, 0,               handle_orp_setpoint_command},
+    {"system/power/set",            0, 0,               handle_system_power_command},
+    {"mode/set",                    0, 0,               handle_mode_command},
+    {"favourite/set",               0, 0,               handle_favourite_command},
+    {"update/install",              0, 0,               handle_update_install_command},
+    {"update/check",                0, 0,               handle_update_check_command},
+    {"reboot",                      0, 0,               handle_reboot_command},
+    {"ha_reset",                    0, 0,               handle_ha_reset_command},
+};
+#define COMMAND_COUNT (sizeof(COMMANDS) / sizeof(COMMANDS[0]))
+
+// Digits accepted for a %d: enough for any index, few enough not to overflow
+#define COMMAND_INDEX_MAX_DIGITS 4
+
+// Match `suffix` (`len` bytes) against a pattern. A %d matches 1 to
+// COMMAND_INDEX_MAX_DIGITS decimal digits, stored in *index (0 if the pattern
+// has none).
+static bool command_matches(const char *pattern, const char *suffix, int len, int *index)
 {
-    char buf[24], *end;
-    if (!data || len <= 0 || len >= (int)sizeof(buf) || memchr(data, '\0', len)) return false;
-    memcpy(buf, data, len);
-    buf[len] = '\0';
-    // Decimal input only; reject exponent, hex, NaN and arbitrary suffixes.
-    bool digit = false, dot = false;
-    for (int i = 0; i < len; i++) {
-        if (buf[i] >= '0' && buf[i] <= '9') digit = true;
-        else if (buf[i] == '.' && !dot) dot = true;
-        else return false;
+    int pos = 0;
+    *index = 0;
+    for (const char *p = pattern; *p; p++) {
+        if (p[0] == '%' && p[1] == 'd') {
+            int digits = 0;
+            while (pos < len && suffix[pos] >= '0' && suffix[pos] <= '9') {
+                if (++digits > COMMAND_INDEX_MAX_DIGITS) {
+                    return false;
+                }
+                *index = *index * 10 + (suffix[pos++] - '0');
+            }
+            if (digits == 0) {
+                return false;
+            }
+            p++;  // past the 'd'
+        } else if (pos >= len || suffix[pos++] != *p) {
+            return false;
+        }
     }
-    if (!digit) return false;
-    double val = strtod(buf, &end) * (ph ? 10.0 : 1.0);
-    int lo = ph ? CHLOR_PH_REMOTE_MIN_TENTHS : CHLOR_ORP_MIN_MV;
-    int hi = ph ? CHLOR_PH_REMOTE_MAX_TENTHS : CHLOR_ORP_MAX_MV;
-    if (*end || !(val >= lo - 0.000001 && val <= hi + 0.000001)) return false;
-    unsigned n = (unsigned)(val + 0.5);
-    if (val - n > 0.000001 || n - val > 0.000001 ||
-        (!ph && n % CHLOR_ORP_STEP_MV)) return false;
+    return pos == len;
+}
 
-    bool ready = false;
-    if (s_pool_state_mutex && xSemaphoreTake(s_pool_state_mutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) == pdTRUE) {
-        ready = !s_pool_state.service_mode &&
-            (ph ? s_pool_state.viron_ph_setpoint_seen : s_pool_state.viron_orp_setpoint_seen);
-        xSemaphoreGive(s_pool_state_mutex);
+// ======================================================
+// Subscription and Dispatch
+// ======================================================
+
+void mqtt_commands_subscribe(void)
+{
+    char topic[MQTT_TOPIC_MAX];
+    for (size_t i = 0; i < COMMAND_COUNT; i++) {
+        const command_t *cmd = &COMMANDS[i];
+        for (int n = cmd->first; n <= cmd->last; n++) {
+            // A pattern without a %d ignores n (its range is just 0)
+            mqtt_topic(topic, sizeof(topic), cmd->pattern, n);
+            mqtt_subscribe(topic, 0);
+        }
     }
-    if (!ready) return false;
-
-    uint8_t channel = ph ? 0x01 : 0x02;
-    uint8_t low = n & 0xff, high = n >> 8;
-    uint8_t cmd[] = {0x02, SELF_DEVICE_ID_HI, SELF_DEVICE_ID_LO, 0xff, 0xff,
-        0x80, 0x00, 0x1e, 0x0f, 0, channel, low, high,
-        (uint8_t)(channel + low + high), 0x03};
-    for (int i = 0; i < 9; i++) cmd[9] += cmd[i];
-    ESP_LOGI(TAG, "Request Viron %s setpoint: %u (wire units)", ph ? "pH" : "ORP", n);
-    return bus_send_bytes(cmd, sizeof(cmd)) == sizeof(cmd);
+    ESP_LOGI(TAG, "Subscribed to command topics");
 }
 
 void mqtt_handle_command(const char *topic, int topic_len, const char *data, int data_len)
 {
-    // esp-mqtt topics aren't NUL-terminated. Parse a terminated copy, so
-    // strtol, the prefix compares and the %s logs below stay inside the topic.
-    // Sized like the subscribed topics (mqtt_poolclient.c).
-    char topic_buf[128];
-    if (topic_len <= 0 || topic_len >= (int)sizeof(topic_buf)) {
-        ESP_LOGW(TAG, "Ignoring command topic of length %d", topic_len);
-        return;
-    }
-    memcpy(topic_buf, topic, topic_len);
-    topic_buf[topic_len] = '\0';
-    topic = topic_buf;
-
-    // Get device ID for topic matching
-    char device_id[32];
-    mqtt_get_device_id(device_id, sizeof(device_id));
-
-    // Build expected topic prefix
-    char topic_prefix[64];
-    snprintf(topic_prefix, sizeof(topic_prefix), "pool/%s/", device_id);
-    int prefix_len = strlen(topic_prefix);
-
-    // Check if topic matches our device
-    if (topic_len < prefix_len || strncmp(topic, topic_prefix, prefix_len) != 0) {
-        ESP_LOGW(TAG, "Topic does not match device ID");
+    int len;
+    const char *suffix = mqtt_topic_suffix(topic, topic_len, &len);
+    if (!suffix) {
+        ESP_LOGW(TAG, "Topic does not match device ID: %.*s", topic_len, topic);
         return;
     }
 
-    // Extract command part (after device prefix)
-    const char *cmd_topic = topic + prefix_len;
-    int cmd_topic_len = topic_len - prefix_len;
-
-    // Parse command type
-    if (strcmp(cmd_topic, "chlorinator/ph_setpoint/set") == 0 ||
-        strcmp(cmd_topic, "chlorinator/orp_setpoint/set") == 0) {
-        if (!chlorinator_setpoint_send(cmd_topic[12] == 'p', data, data_len))
-            ESP_LOGW(TAG, "Rejected or failed Viron setpoint command");
-    }
-    else if (strncmp(cmd_topic, "channel/", 8) == 0 && cmd_topic_len > 12) {
-        // Extract channel number (formats: "channel/N/set", "channel/N/power/set",
-        // "channel/N/mode/set")
-        char *endptr;
-        int channel = (int)strtol(cmd_topic + 8, &endptr, 10);
-        if (endptr == cmd_topic + 8 || *endptr != '/') {
-            ESP_LOGE(TAG, "Invalid channel topic format: %s", cmd_topic);
+    for (size_t i = 0; i < COMMAND_COUNT; i++) {
+        const command_t *cmd = &COMMANDS[i];
+        int index;
+        if (!command_matches(cmd->pattern, suffix, len, &index)) {
+            continue;
+        }
+        if (index < cmd->first || index > cmd->last) {
+            ESP_LOGE(TAG, "Ignoring %.*s: %d is outside %d-%d",
+                     len, suffix, index, cmd->first, cmd->last);
             return;
         }
-        if (channel < 1 || channel > MAX_CHANNELS) {
-            ESP_LOGE(TAG, "Invalid channel number: %d", channel);
-            return;
-        }
-        int suffix_len = cmd_topic_len - (int)(endptr - cmd_topic);
-        if (suffix_len == 4 && strncmp(endptr, "/set", 4) == 0) {
-            handle_channel_command(channel, data, data_len);
-        } else if (suffix_len == 10 && strncmp(endptr, "/power/set", 10) == 0) {
-            handle_channel_power_command(channel, data, data_len);
-        } else if (suffix_len == 9 && strncmp(endptr, "/mode/set", 9) == 0) {
-            handle_channel_mode_command(channel, data, data_len);
-        } else {
-            ESP_LOGE(TAG, "Invalid channel topic format: %s", cmd_topic);
-        }
+        cmd->handler(index, data, data_len);
+        return;
     }
-    else if (strncmp(cmd_topic, "light/", 6) == 0 && cmd_topic_len > 10) {
-        // Extract zone number (formats: "light/N/set", "light/N/color/set",
-        // "light/N/resync")
-        char *endptr;
-        int zone = (int)strtol(cmd_topic + 6, &endptr, 10);
-        if (endptr == cmd_topic + 6 || *endptr != '/') {
-            ESP_LOGE(TAG, "Invalid light topic format: %s", cmd_topic);
-            return;
-        }
-        if (zone < 1 || zone > MAX_LIGHT_ZONES) {
-            ESP_LOGE(TAG, "Invalid light zone: %d", zone);
-            return;
-        }
-        int suffix_len = cmd_topic_len - (int)(endptr - cmd_topic);
-        if (suffix_len == 4 && strncmp(endptr, "/set", 4) == 0) {
-            handle_light_command(zone, data, data_len);
-        } else if (suffix_len == 10 && strncmp(endptr, "/color/set", 10) == 0) {
-            handle_light_color_command(zone, data, data_len);
-        } else if (suffix_len == 7 && strncmp(endptr, "/resync", 7) == 0) {
-            handle_light_resync_command(zone);
-        } else {
-            ESP_LOGE(TAG, "Invalid light topic format: %s", cmd_topic);
-        }
-    }
-    else if (strncmp(cmd_topic, "valve/", 6) == 0 && cmd_topic_len > 8) {
-        // Extract valve number (format: "valve/N/set")
-        char *endptr;
-        int valve = (int)strtol(cmd_topic + 6, &endptr, 10);
-        if (endptr == cmd_topic + 6 || *endptr != '/') {
-            ESP_LOGE(TAG, "Invalid valve topic format: %s", cmd_topic);
-            return;
-        }
-        if (valve >= 1 && valve <= MAX_VALVE_SLOTS) {
-            handle_valve_command(valve, data, data_len);
-        } else {
-            ESP_LOGE(TAG, "Invalid valve number: %d", valve);
-        }
-    }
-    else if (strncmp(cmd_topic, "heater/", 7) == 0) {
-        // Suffixes: "/set" (on/off), "/pool_setpoint/set", "/spa_setpoint/set"
-        char *endptr;
-        int idx = (int)strtol(cmd_topic + 7, &endptr, 10);
-        int suffix_len = cmd_topic_len - (int)(endptr - cmd_topic);
-        if (endptr == cmd_topic + 7 || idx < 0 || idx >= MAX_HEATERS) {
-            ESP_LOGE(TAG, "Invalid heater topic: %s", cmd_topic);
-        } else if (suffix_len == 4 && strncmp(endptr, "/set", 4) == 0) {
-            handle_heater_command(data, data_len, idx);
-        } else if (suffix_len == 18 && strncmp(endptr, "/pool_setpoint/set", 18) == 0) {
-            handle_heater_setpoint_command(idx, true, data, data_len);
-        } else if (suffix_len == 17 && strncmp(endptr, "/spa_setpoint/set", 17) == 0) {
-            handle_heater_setpoint_command(idx, false, data, data_len);
-        } else {
-            ESP_LOGE(TAG, "Invalid heater topic: %s", cmd_topic);
-        }
-    }
-    else if (strncmp(cmd_topic, "system/power/set", 16) == 0) {
-        handle_system_power_command(data, data_len);
-    }
-    else if (strncmp(cmd_topic, "mode/set", 8) == 0) {
-        handle_mode_command(data, data_len);
-    }
-    else if (strncmp(cmd_topic, "favourite/set", 13) == 0) {
-        handle_favourite_command(data, data_len);
-    }
-    else {
-        ESP_LOGW(TAG, "Unknown command topic: %.*s", cmd_topic_len, cmd_topic);
-    }
+    ESP_LOGW(TAG, "Unknown command topic: %.*s", len, suffix);
 }

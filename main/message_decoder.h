@@ -34,18 +34,6 @@ typedef struct {
 bool decode_message(const uint8_t *data, int len, message_decoder_context_t *ctx);
 
 /**
- * Verify checksum for protocol messages
- *
- * Checksum = sum of all data bytes from index 10 to (len-3), low byte only.
- * The checksum byte is at (len-2).
- *
- * @param data Message bytes
- * @param len Length of message
- * @return true if checksum is valid, false otherwise
- */
-bool verify_message_checksum(const uint8_t *data, int len);
-
-/**
  * Get device name from address bytes.
  *
  * If the address is known, returns a static label. Otherwise formats
@@ -77,12 +65,8 @@ const char* get_device_slug(uint8_t addr_hi, uint8_t addr_lo, char *buf, size_t 
  */
 const char* get_gateway_comms_status_text(uint16_t code);
 
-// External constant arrays. LIGHTING_COLOR_NAMES lives in lighting_colors.c;
-// the channel state names and helpers are declared in pool_state.h.
-extern const char *LIGHTING_COLOR_NAMES[];
-
-// Constant counts
-#define LIGHTING_COLOR_COUNT 51
+// LIGHTING_COLOR_NAMES (lighting_colors.c), and the channel state names and
+// helpers, are declared in pool_state.h.
 
 /**
  * Get channel type name from type code
@@ -122,6 +106,20 @@ const uint8_t* multicolor_light_color_codes(uint8_t light_type, int *count);
 #define CHANNEL_CATEGORY_LIGHT          0x02
 #define CHANNEL_CATEGORY_HEATER_POWER   0x03  // Controlled Heater Power
 #define CHANNEL_CATEGORY_SECONDARY_HEATER 0x05  // Secondary Heater (0x04 not observed)
+
+// Slot byte (payload[0]) of the chlorinator setpoint request (CMD 0x1E),
+// setpoint (CMD 0x1D) and reading (CMD 0x1F) messages.
+#define CHLOR_SLOT_OUTPUT_LEVEL 0x00
+#define CHLOR_SLOT_PH           0x01
+#define CHLOR_SLOT_ORP          0x02
+
+// Slot byte (payload[0]) of the temperature setpoint command (CMD 0x19).
+#define TEMP_SET_SLOT_POOL      0x01
+#define TEMP_SET_SLOT_SPA       0x02
+#define TEMP_SET_SLOT_HEATERS   0x03  // Heater pair, °C and °F
+
+// pH values (setpoints and readings) are carried as pH x 10, e.g. 74 = 7.4.
+#define CHLOR_PH_SCALE          10
 
 // Register IDs used in CMD 0x38 (register data) and CMD 0x3A (register write).
 // See PROTOCOL.md Appendix A for the full dispatch table.
@@ -200,9 +198,9 @@ typedef enum {
     REG_ID_HEATER1_ONOFF        = 0xE6,  // Heater 1 on/off state
     REG_ID_HEATER1_POOL_SETPOINT = 0xE7,  // Pool temperature setpoint (Heater 1)
     REG_ID_HEATER1_SPA_SETPOINT  = 0xE8,  // Spa temperature setpoint (Heater 1)
-    REG_ID_HEATER2_ONOFF         = 0xE9,  // Heater 2 on/off state — tentative, see PROTOCOL.md Appendix A
+    REG_ID_HEATER2_ONOFF         = 0xE9,  // Heater 2 on/off state
     REG_ID_HEATER2_POOL_SETPOINT = 0xEA,  // Heater 2 pool setpoint
-    REG_ID_HEATER2_SPA_SETPOINT  = 0xEB,  // Heater 2 spa setpoint — tentative, see PROTOCOL.md Appendix A
+    REG_ID_HEATER2_SPA_SETPOINT  = 0xEB,  // Heater 2 spa setpoint
     REG_ID_CHLOR_CELL_RUNNING_TIME = 0xE0,  // Cell running time in hours (slot 0x0B, Viron Chlorinator), 4-byte LE
     REG_ID_CHLOR_LOW_SALT_RUNNING_TIME = 0xE1,  // Low salt cell running time in hours (slot 0x0B, Viron Chlorinator), 4-byte LE
     REG_ID_CHLOR_LOWEST_PH         = 0xE2,  // Lowest pH measured × 10 (slot 0x0B, Viron Chlorinator), 2-byte LE

@@ -2,6 +2,7 @@
 #define POOL_STATE_H
 
 #include "config.h"
+#include "framing.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include <stdint.h>
@@ -19,7 +20,7 @@
 #define CHANNEL_STATE_HIGH   5
 #define CHANNEL_STATE_COUNT  6
 #define OFF_AUTO_ON_COUNT    3
-extern const char *CHANNEL_STATE_NAMES[];
+extern const char *const CHANNEL_STATE_NAMES[];
 
 // Name of a channel state code (0-5), or "Unknown"
 const char *channel_state_name(uint8_t state);
@@ -31,25 +32,21 @@ const char *off_auto_on_name(uint8_t state);
 // (exact length, case-insensitive), or -1 if it matches none
 int channel_state_parse(const char *payload, int payload_len, int count);
 
-// This firmware's own bus address ("Pool Controller ESP32")
-#define SELF_DEVICE_ID_HI 0xAC
-#define SELF_DEVICE_ID_LO 0x1D
-
 // Lighting colors
 #define LIGHTING_COLOR_COUNT 51
-extern const char *LIGHTING_COLOR_NAMES[];
+extern const char *const LIGHTING_COLOR_NAMES[];
 
 // Lighting zone preset names
 #define LIGHT_ZONE_NAME_COUNT 6
-extern const char *LIGHT_ZONE_NAME_TABLE[];
+extern const char *const LIGHT_ZONE_NAME_TABLE[];
 
 // Gas heater status names (indexed by gas_heater_status_t)
 #define HEATER_STATUS_NAME_COUNT 7
-extern const char *HEATER_STATUS_NAMES[];
+extern const char *const HEATER_STATUS_NAMES[];
 
 // Gas heater burner state names (indexed by gas_heater_burner_state_t)
 #define BURNER_STATE_NAME_COUNT 3
-extern const char *BURNER_STATE_NAMES[];
+extern const char *const BURNER_STATE_NAMES[];
 
 // Channel type codes (PROTOCOL.md 0x0B "Channel Types")
 typedef enum {
@@ -127,7 +124,17 @@ typedef enum {
 typedef struct {
     bool valid;
 
+    // The heater's on/off setting: register 0xE6 (Heater 1) / 0xE9 (Heater 2),
+    // the register the switch writes. It stays on while the thermostat holds
+    // the heater off at the setpoint; see `heating`.
     bool on;
+
+    // Whether the heater's power output is energised now (CMD 0x12 bit 0 from
+    // the Connect 8/10, for a Connect Inbuilt Heater 1 only). Clears when the
+    // water reaches the setpoint and sets again when it needs heat, with `on`
+    // unchanged.
+    bool heating;
+    bool heating_valid;
 
     // Temperature setpoints (per heater): 0xE7/0xE8 (Heater 1), 0xEA/0xEB (Heater 2)
     uint8_t pool_setpoint;     // °C
@@ -207,8 +214,6 @@ typedef struct {
                                 // 0x00 (not connected) from a genuine 0°C
 } seen_device_t;
 
-// Operating mode values (CMD 0x14 status broadcast and register 0x65; note
-// CMD 0x2A uses inverted Pool/Spa values)
 // Viron Chlorinator statistics (registers 0xE0-0xE6, slot 0x0B), in register
 // order; index = register - REG_ID_CHLOR_CELL_RUNNING_TIME
 typedef enum {
@@ -228,10 +233,10 @@ static inline bool chlor_stat_is_ph(chlor_stat_t stat)
     return stat == CHLOR_STAT_LOWEST_PH || stat == CHLOR_STAT_HIGHEST_PH;
 }
 
+// Operating mode values (CMD 0x14 status broadcast and register 0x65; note
+// CMD 0x2A uses inverted Pool/Spa values)
 #define MODE_SPA   0x00
 #define MODE_POOL  0x01
-
-// Favourite slot (indices 0–7: Pool, Spa, Fav1–Fav6)
 
 // Favourite values (shared by CMD 0x2A commands and active_favourite).
 // Pool/Spa are built-ins at values 0x00/0x01; user favourites are 0x02-0x07.
@@ -372,10 +377,10 @@ typedef struct {
     bool orp_valid;
     uint32_t ph_reading_ms;    // When ph_reading arrived (ms since boot)
     uint32_t orp_reading_ms;   // When orp_reading arrived (ms since boot)
+    bool viron_ph_setpoint_seen;
+    bool viron_orp_setpoint_seen;
     bool ph_setpoint_valid;
     bool orp_setpoint_valid;
-    bool viron_ph_setpoint_seen;  // Confirmed CMD 0x1D from address 0x0084
-    bool viron_orp_setpoint_seen;
     uint8_t chlor_mode;        // CMD 0x12 status byte, meaning unknown (see PROTOCOL.md)
     bool chlor_mode_valid;
     uint32_t chlor_stats[CHLOR_STAT_COUNT];   // Chlorinator statistics, indexed by chlor_stat_t
@@ -383,10 +388,18 @@ typedef struct {
     uint8_t chlor_output_level;       // Chlorine output level 1–8 (from VX 11S v3, address 0x0081)
     bool chlor_output_level_valid;
 
+    // VX 11S v3 (0x0081) Safety Backwash: on at each CMD 0x1C 01, off at 0x1C 00
+    // or once no 0x1C has arrived for BACKWASH_TIMEOUT_MS. Valid once the chlorinator has been heard
+    // (its CMD 0x12 status), so the entity exists before the first backwash.
+    bool backwash_active;
+    bool backwash_valid;
+    uint32_t backwash_last_ms;        // When the last CMD 0x1C arrived (ms since boot)
+
     // Controller time/clock
     uint8_t controller_minutes;
     uint8_t controller_hours;
     uint8_t controller_day_of_week; // 0=Monday, 6=Sunday
+    uint32_t controller_time_ms;    // When the last CMD 0xFD arrived (ms since boot)
     bool controller_time_valid;
 
     // Controller service mode (CMD 0x12 status bitfield, bit 1)
@@ -405,16 +418,11 @@ typedef struct {
     // byte-level recovery events, not messages: the discarded bytes never reach
     // the decoder, so they are tracked separately from messages_* above. A clean
     // stutter typically costs one resync; sustained noise costs one per byte
-    // stepped. resyncs_total is the sum of the per-type counters below.
+    // stepped. resyncs counts each kind, indexed by framing_result_t (only
+    // the results framing_result_is_resync() accepts are ever counted), and
+    // resyncs_total is their sum.
     uint32_t resyncs_total;
-    uint32_t resyncs_no_start;            // No START (0x02) in buffer; run discarded
-    uint32_t resyncs_bad_header_checksum; // Header checksum (byte 9) mismatch
-    uint32_t resyncs_bad_frame_type;      // Frame type bytes (5-6) not 80 00 or 00 00
-    uint32_t resyncs_bad_length;          // Length field (byte 8) out of range
-    uint32_t resyncs_bad_end;             // End byte != 0x03 at declared length
-    uint32_t resyncs_bad_data_checksum;   // Data checksum mismatch
-    uint32_t resyncs_buffer_overflow;     // Buffer filled without a complete frame
-    uint32_t resyncs_unexpected;          // Resync for unexpected reason - this should be investigated
+    uint32_t resyncs[FRAMING_RESULT_COUNT];
 
     // Timers (up to MAX_TIMERS)
     timer_state_t timers[MAX_TIMERS];
@@ -446,7 +454,10 @@ static inline bool separate_pool_spa_modes_off(const pool_state_t *state)
     return state->separate_pool_spa_modes_valid && !state->separate_pool_spa_modes;
 }
 
-// Global pool state (defined in main.c)
+// Global pool state (defined in main.c).
+// Only the bus task writes it (the message decoder and the resync counters),
+// always holding s_pool_state_mutex. The bus task reads it without the lock;
+// every other task must take the mutex to read it, and must never write it.
 extern pool_state_t s_pool_state;
 extern SemaphoreHandle_t s_pool_state_mutex;
 

@@ -13,6 +13,7 @@ idf_component_register(
         "mqtt_publish.c"
         "mqtt_discovery.c"
         "mqtt_commands.c"
+        "mqtt_topic.c"
         "web_handlers.c"
         "web_log.c"
         "web_origin.c"
@@ -29,7 +30,7 @@ idf_component_register(
         "channel_energy.c"
         "unknown_buffer.c"
         "dns_server.c"
-        "heap_monitor.c"
+        "device_diagnostics.c"
         "firmware_update.c"
         "firmware_version.c"
         "usage_report.c"
@@ -41,6 +42,14 @@ idf_component_register(
         "static/oat.min.css"
         "static/app.css"
         "static/app.js"
+        "static/dashboard.js"
+        "static/device.js"
+        "static/wifi.js"
+        "static/status.js"
+        "static/mqtt.js"
+        "static/firmware.js"
+        "static/unknown_msgs.js"
+        "static/log.js"
     EMBED_FILES
         "static/favicon.png"
     REQUIRES
@@ -61,3 +70,7 @@ idf_component_register(
         mdns
         json
 )
+
+# CMD_TABLE in message_decoder.c is indexed by command byte with designated
+# initializers: a duplicate row would silently replace the first.
+set_source_files_properties(message_decoder.c PROPERTIES COMPILE_OPTIONS "-Werror=override-init")
