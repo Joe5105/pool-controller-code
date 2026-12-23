@@ -1865,37 +1865,33 @@ static esp_err_t ha_reset_post_handler(httpd_req_t *req)
 
 static esp_err_t unknown_msgs_json_handler(httpd_req_t *req)
 {
+    unknown_entry_t *snap = malloc(UNKNOWN_BUFFER_CAPACITY * sizeof(*snap));
+    if (!snap) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM (unknown snapshot)");
+        return ESP_FAIL;
+    }
     locked_unknown_buffer_t locked = unknown_buffer_lock_for_read();
-    const int count = locked.count;
-    const unknown_entry_t *snap = locked.entries;
-    if (snap == NULL) {
-        httpd_resp_send_err(
-            req, HTTPD_500_INTERNAL_SERVER_ERROR, "Couldn't acquire unknown buffer lock, try again"
-        );
+    if (!locked.entries) {
+        free(snap);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                            "Couldn't acquire unknown buffer lock, try again");
         return ESP_FAIL;
     }
+    const int count = MIN(locked.count, UNKNOWN_BUFFER_CAPACITY);
+    memcpy(snap, locked.entries, (size_t)count * sizeof(*snap));
+    unknown_buffer_unlock_after_read();
 
-    cJSON *root = cJSON_CreateObject();
-    if (!root) {
-        unknown_buffer_unlock_after_read();
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
-        return ESP_FAIL;
-    }
-    cJSON_AddNumberToObject(root, "count", count);
-    cJSON *arr = cJSON_CreateArray();
-    if (!arr) {
-        unknown_buffer_unlock_after_read();
-        cJSON_Delete(root);
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
-        return ESP_FAIL;
-    }
-
-    char hex_buf[UNKNOWN_BUFFER_MAX_RAW_BYTES * FRAMING_HEX_CHARS_PER_BYTE + 1];
-    for (int i = 0; i < count; i++) {
+    ESP_LOGI(TAG, "Streaming %d unknown entries; heap=%lu", count, (unsigned long)esp_get_free_heap_size());
+    char prefix[48];
+    snprintf(prefix, sizeof(prefix), "{\"count\":%d,\"entries\":[", count);
+    httpd_resp_set_type(req, "application/json; charset=UTF-8");
+    esp_err_t err = httpd_resp_send_chunk(req, prefix, HTTPD_RESP_USE_STRLEN);
+    char hex_buf[UNKNOWN_BUFFER_MAX_RAW_BYTES * 3 + 1];
+    for (int i = 0; err == ESP_OK && i < count; i++) {
         const unknown_entry_t *e = &snap[i];
         cJSON *obj = cJSON_CreateObject();
-        if (!obj) continue;
-
+        if (!obj) { err = ESP_ERR_NO_MEM; break; }
+        bool ok = true;
         // Decode address/command fields from the raw frame
         // Frame layout: [START=0][SRC=1-2][DST=3-4][FRAME_TYPE=5-6][CMD=7][LEN=8][HDR_CHK=9][DATA=10...]
         char addr_str[8];
@@ -1907,18 +1903,18 @@ static esp_err_t unknown_msgs_json_handler(httpd_req_t *req)
         uint8_t cmd    = (e->raw_len > 7) ? e->raw[7] : 0;
 
         snprintf(addr_str, sizeof(addr_str), "0x%02X%02X", src_hi, src_lo);
-        cJSON_AddStringToObject(obj, "src", addr_str);
-        cJSON_AddStringToObject(obj, "src_name",
-            get_device_name(src_hi, src_lo, name_buf, sizeof(name_buf)));
+        ok = (cJSON_AddStringToObject(obj, "src", addr_str) != NULL) && ok;
+        ok = (cJSON_AddStringToObject(obj, "src_name",
+            get_device_name(src_hi, src_lo, name_buf, sizeof(name_buf))) != NULL) && ok;
 
         snprintf(addr_str, sizeof(addr_str), "0x%02X%02X", dst_hi, dst_lo);
-        cJSON_AddStringToObject(obj, "dst", addr_str);
-        cJSON_AddStringToObject(obj, "dst_name",
-            get_device_name(dst_hi, dst_lo, name_buf, sizeof(name_buf)));
+        ok = (cJSON_AddStringToObject(obj, "dst", addr_str) != NULL) && ok;
+        ok = (cJSON_AddStringToObject(obj, "dst_name",
+            get_device_name(dst_hi, dst_lo, name_buf, sizeof(name_buf))) != NULL) && ok;
 
         char cmd_str[7];
         snprintf(cmd_str, sizeof(cmd_str), "0x%02X", cmd);
-        cJSON_AddStringToObject(obj, "cmd", cmd_str);
+        ok = (cJSON_AddStringToObject(obj, "cmd", cmd_str) != NULL) && ok;
 
         // The stored bytes as hex, secret values masked: raw[] holds only the
         // first UNKNOWN_BUFFER_MAX_RAW_BYTES bytes of the frame. Every byte takes
@@ -1929,41 +1925,41 @@ static esp_err_t unknown_msgs_json_handler(httpd_req_t *req)
                                                     hex_buf, sizeof(hex_buf));
         int payload_end = MIN((int)e->raw_len - 2, stored_len);
         if (hex_len > 0) hex_buf[hex_len - 1] = '\0';
-        cJSON_AddStringToObject(obj, "raw", hex_buf);
+        ok = (cJSON_AddStringToObject(obj, "raw", hex_buf) != NULL) && ok;
 
         if (payload_end > FRAMING_PAYLOAD_OFFSET &&
             payload_end * FRAMING_HEX_CHARS_PER_BYTE <= hex_len) {
             hex_buf[payload_end * FRAMING_HEX_CHARS_PER_BYTE - 1] = '\0';
-            cJSON_AddStringToObject(obj, "payload",
-                                    hex_buf + FRAMING_PAYLOAD_OFFSET * FRAMING_HEX_CHARS_PER_BYTE);
+            ok = (cJSON_AddStringToObject(obj, "payload", hex_buf + FRAMING_PAYLOAD_OFFSET * FRAMING_HEX_CHARS_PER_BYTE) != NULL) && ok;
         } else {
-            cJSON_AddStringToObject(obj, "payload", "");
+            ok = (cJSON_AddStringToObject(obj, "payload", "") != NULL) && ok;
         }
 
-        cJSON_AddBoolToObject(obj,   "is_error",   e->is_error);
+        ok = (cJSON_AddBoolToObject(obj,   "is_error",   e->is_error) != NULL) && ok;
         char reason_buf[24];
-        cJSON_AddStringToObject(obj, "reason",     unknown_entry_reason(e, reason_buf, sizeof(reason_buf)));
-        cJSON_AddNumberToObject(obj, "raw_len",    (double)e->raw_len);
-        cJSON_AddNumberToObject(obj, "hits",       (double)e->hit_count);
-        cJSON_AddNumberToObject(obj, "first_seen", (double)e->first_seen);
-        cJSON_AddNumberToObject(obj, "last_seen",  (double)e->last_seen);
+        ok = (cJSON_AddStringToObject(obj, "reason", unknown_entry_reason(e, reason_buf, sizeof(reason_buf))) != NULL) && ok;
+        ok = (cJSON_AddNumberToObject(obj, "raw_len",    (double)e->raw_len) != NULL) && ok;
+        ok = (cJSON_AddNumberToObject(obj, "hits",       (double)e->hit_count) != NULL) && ok;
+        ok = (cJSON_AddNumberToObject(obj, "first_seen", (double)e->first_seen) != NULL) && ok;
+        ok = (cJSON_AddNumberToObject(obj, "last_seen",  (double)e->last_seen) != NULL) && ok;
 
-        cJSON_AddItemToArray(arr, obj);
+        char *json = ok ? cJSON_PrintUnformatted(obj) : NULL;
+        cJSON_Delete(obj);
+        if (!json) { err = ESP_ERR_NO_MEM; break; }
+        if (i > 0) err = httpd_resp_send_chunk(req, ",", 1);
+        if (err == ESP_OK) err = httpd_resp_send_chunk(req, json, HTTPD_RESP_USE_STRLEN);
+        cJSON_free(json);
     }
+    free(snap);
+    ESP_LOGI(TAG, "Unknown stream finished; heap=%lu", (unsigned long)esp_get_free_heap_size());
+    if (err == ESP_OK) err = httpd_resp_send_chunk(req, "]}", 2);
+    if (err == ESP_OK) return httpd_resp_send_chunk(req, NULL, 0);
 
-    unknown_buffer_unlock_after_read();
-    cJSON_AddItemToObject(root, "entries", arr);
-
-    char *json = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (!json) {
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "JSON error");
-        return ESP_FAIL;
-    }
-
-    send_json(req, json);
-    free(json);
-    return ESP_OK;
+    // Headers may already be sent; do not append an error page to JSON.
+    // Returning failure closes the session instead of claiming success with
+    // a partial list. All allocations and the buffer lock are released.
+    ESP_LOGW(TAG, "Unknown messages stream failed: %s", esp_err_to_name(err));
+    return ESP_FAIL;
 }
 
 static esp_err_t unknown_msgs_clear_handler(httpd_req_t *req)
