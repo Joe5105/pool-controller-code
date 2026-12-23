@@ -422,10 +422,6 @@ esp_err_t viron_post(httpd_req_t *req,uint8_t own){
         if(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(j,"confirm"))&&cJSON_IsNumber(v)&&v->valuedouble==v->valueint&&v->valueint>=1&&v->valueint<=VIRON_ACID_INHIBIT_MAX_MINUTES)rc=viron_request_maintenance(own,5,(unsigned)v->valueint);
     }else if(cJSON_IsString(action)&&!strcmp(action->valuestring,"trace_raw")){
         cJSON *v=cJSON_GetObjectItemCaseSensitive(j,"enabled");if(cJSON_IsBool(v)){viron_trace_set_raw(cJSON_IsTrue(v));rc=ESP_OK;}
-    }else if(cJSON_IsString(action)&&(!strcmp(action->valuestring,"set_ph")||!strcmp(action->valuestring,"set_orp"))){
-        cJSON *v=cJSON_GetObjectItemCaseSensitive(j,"value");bool ph=!strcmp(action->valuestring,"set_ph");
-        if(cJSON_IsNumber(v)&&v->valuedouble==v->valueint&&v->valueint>=0)
-            rc=viron_request_setpoint(own,ph,(unsigned)v->valueint);
     }
     cJSON_Delete(j);
     if(rc!=ESP_OK){httpd_resp_set_status(req,"400 Bad Request");return httpd_resp_sendstr(req,"Could not save/read; check device and access code");}

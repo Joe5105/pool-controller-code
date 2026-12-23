@@ -279,35 +279,8 @@ static esp_err_t viron_handler_inner(httpd_req_t *req)
 }
 
 bool ble_manager_setpoint_command(bool ph,const char *data,int len){
-    char buf[24],*end;
-    if(!data||len<=0||len>=(int)sizeof(buf)||memchr(data,0,len))return false;
-    memcpy(buf,data,len);buf[len]=0;
-    bool digit=false,dot=false;
-    for(int i=0;i<len;i++){
-        if(buf[i]>='0'&&buf[i]<='9')digit=true;
-        else if(buf[i]=='.'&&!dot)dot=true;
-        else return false;
-    }
-    if(!digit)return false;
-    double val=strtod(buf,&end)*(ph?10.0:1.0);
-    if(*end||!(val>=(ph?72:400)-0.000001&&val<=(ph?78:800)+0.000001))return false;
-    unsigned n=(unsigned)(val+0.5);
-    if(val-n>0.000001||n-val>0.000001||(!ph&&n%10))return false;
-    bool safe=false;
-    if(s_pool_state_mutex&&xSemaphoreTake(s_pool_state_mutex,0)==pdTRUE){
-        safe=!s_pool_state.service_mode;
-        xSemaphoreGive(s_pool_state_mutex);
-    }
-    if(!safe||!s_op_mutex||xSemaphoreTake(s_op_mutex,0)!=pdTRUE)return false;
-    portENTER_CRITICAL(&s_lock);
-    bool ready=s_ready&&!s_scanning;
-    uint8_t own=s_own_addr_type;
-    portEXIT_CRITICAL(&s_lock);
-    esp_err_t rc=ESP_ERR_INVALID_STATE;
-    if(ready&&!dolphin_busy()&&wifi_is_connected()&&!wifi_is_provisioning_active())rc=viron_request_setpoint(own,ph,n);
-    xSemaphoreGive(s_op_mutex);
-    if(rc==ESP_OK)ESP_LOGI(TAG,"MQTT Viron %s write requested: %u",ph?"pH":"ORP",n);
-    return rc==ESP_OK;
+    (void)ph;(void)data;(void)len;
+    return false; // Use the Connect 10 bus controls instead.
 }
 static esp_err_t serialized(httpd_req_t *req, esp_err_t (*handler)(httpd_req_t *))
 {

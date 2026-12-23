@@ -227,10 +227,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
         esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
         snprintf(topic, sizeof(topic), "pool/%s/chlorinator/orp_setpoint/set", device_id);
         esp_mqtt_client_subscribe(s_mqtt_client, topic, 0);
-        snprintf(topic,sizeof(topic),"pool/%s/ble/viron/ph_target/set",device_id);
-        esp_mqtt_client_subscribe(s_mqtt_client,topic,0);
-        snprintf(topic,sizeof(topic),"pool/%s/ble/viron/orp_target/set",device_id);
-        esp_mqtt_client_subscribe(s_mqtt_client,topic,0);
+        // BLE setpoint control retired; bus setpoint subscriptions remain.
 
         // Subscribe to the system baseline power config
         snprintf(topic, sizeof(topic), "pool/%s/system/power/set", device_id);

@@ -3,6 +3,9 @@
 // and protocols/ble_iot_protocol.json (system_status: FFF8 / 07).
 // Explicit start/stop only; no steering, cycle or schedule changes.
 #include "dolphin_ble.h"
+#include "pool_state.h"
+#include "freertos/semphr.h"
+#include <strings.h>
 #include "host/ble_gap.h"
 #include "host/ble_gatt.h"
 #include "host/ble_att.h"
@@ -107,7 +110,27 @@ int dolphin_control(uint8_t own,bool on){
     ble_addr_t peer={.type=c.type};memcpy(peer.val,c.addr,6);
     return begin(own,&peer,on?1:2);
 }
+// Only suppress automatic polling for an explicitly identified robot power channel.
+// Unknown channel mapping leaves generic installations unchanged.
+static bool dolphin_power_off(void){
+    bool off=false;
+    if(s_pool_state_mutex&&xSemaphoreTake(s_pool_state_mutex,0)==pdTRUE){
+        for(unsigned i=0;i<MAX_CHANNELS;i++){
+            const channel_state_t *ch=&s_pool_state.channels[i];
+            if(ch->configured&&!strcasecmp(ch->name,"Wall-e")){
+                off=!ch->active;break;
+            }
+        }
+        xSemaphoreGive(s_pool_state_mutex);
+    }
+    return off;
+}
 void dolphin_poll(uint8_t own){
+    static bool was_off;
+    static int64_t ready_after;
+    if(dolphin_power_off()){was_off=true;return;}
+    if(was_off){was_off=false;ready_after=esp_timer_get_time()+10000000LL;}
+    if(esp_timer_get_time()<ready_after)return;
     portENTER_CRITICAL(&lock);
     bool due=cfg.version==1&&cfg.enabled&&!busy&&esp_timer_get_time()>=next_poll_us;
     portEXIT_CRITICAL(&lock);
@@ -386,10 +409,10 @@ void dolphin_status(cJSON *root){
         int64_t age=(esp_timer_get_time()-ts)/1000000;
         cJSON_AddNumberToObject(d,"age_seconds",age);
         cJSON_AddNumberToObject(d,"sample_id",ts);
-        bool ready=saved_match&&ok&&!b&&age<=180;
+        bool ready=saved_match&&ok&&!b&&age<=180&&!dolphin_power_off();
         cJSON_AddBoolToObject(d,"can_start",ready&&data[1]==0);
         cJSON_AddBoolToObject(d,"can_stop",ready&&(data[1]==1||data[1]==5));
-        cJSON_AddBoolToObject(d,"fresh",age<=180&&(ok||(b&&!cmd_in_flight)));
+        cJSON_AddBoolToObject(d,"fresh",!dolphin_power_off()&&age<=180&&(ok||(b&&!cmd_in_flight)));
     }
     cJSON_AddStringToObject(d,"stage",s);cJSON_AddNumberToObject(d,"error",err);
     cJSON_AddNumberToObject(d,"notifications",n);cJSON_AddStringToObject(d,"raw",captured);

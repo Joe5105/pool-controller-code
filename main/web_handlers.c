@@ -831,8 +831,7 @@ static esp_err_t scan_get_handler(httpd_req_t *req)
             .channel = 0,
             .show_hidden = false,
             .scan_type = WIFI_SCAN_TYPE_ACTIVE,
-            .scan_time.active.min = WIFI_SCAN_TIME_MIN_MS,
-            .scan_time.active.max = WIFI_SCAN_TIME_MAX_MS,
+            // Use the driver default active scan timings for BLE coexistence.
         };
 
         // Marked running before starting, so a fast done event isn't missed.
@@ -2522,10 +2521,7 @@ static const char BLE_PAGE[] =
     "<div class='metric'><b id='vironPh'>&mdash;</b><span class='muted small' id='vironPhTarget'>pH</span></div>"
     "<div class='metric'><b id='vironRssi'>&mdash;</b><span class='muted small'>Connection RSSI</span></div></div>"
     "<dl id='vironData' class='kv'></dl><hr>"
-    "<h3>Experimental setpoint control</h3>"
-    "<p class='muted small'>Connect 10 may override these settings. Each change is read back over BLE.</p>"
-    "<form id='phWrite'><label for='phWriteValue'>pH target</label><input id='phWriteValue' type='number' min='7.2' max='7.8' step='0.1' required><button id='phWriteBtn' type='submit' disabled>Set pH</button></form>"
-    "<form id='orpWrite'><label for='orpWriteValue'>ORP target (mV)</label><input id='orpWriteValue' type='number' min='400' max='800' step='10' required><button id='orpWriteBtn' type='submit' disabled>Set ORP</button></form>"
+    "<p class='muted small'>Use the main pool controls for pH and ORP targets.</p>"
     "<details><summary>Experimental maintenance</summary><p class='muted small'>Reset may permanently erase cell usage and diagnostic history. Export the trace first. No automatic retries.</p><button id='resetStats' type='button' class='outline' disabled>Reset chlorinator statistics</button><button id='dismissInfo' type='button' class='outline' disabled>Dismiss information message</button><button id='reverseCell' type='button' class='outline' disabled>Trigger cell reversal</button><form id='acidForm'><label for='acidMinutes'>Temporarily inhibit acid dosing (minutes, max 24 hours)</label><select id='acidPreset' aria-label='Quick duration'><option value=''>Choose duration</option><option value='30'>30 minutes</option><option value='60'>1 hour</option><option value='120'>2 hours</option><option value='240'>4 hours</option><option value='480'>8 hours</option><option value='1440'>24 hours</option></select><input id='acidMinutes' aria-label='Custom duration in minutes' type='number' min='1' max='1440' step='1' value='10' required><button id='acidInhibit' type='submit' disabled>Inhibit acid dosing</button></form><small>Timed inhibition only; automatic dosing resumes when the device timer expires. Check the actual remaining time and water chemistry. Existing inhibition must expire before another request. Reversal requires an active cell.</small></details>"
     "<p id='writeResult' role='status' class='muted small'></p>"
     "<details><summary>Statistics and dosing details</summary><dl id='vironStats' class='kv mt-4'></dl></details>"
@@ -2592,10 +2588,7 @@ static const char BLE_PAGE[] =
     "async function refresh(){if(loading||document.hidden)return;loading=true;try{const r=await fetch('/ble/status',{cache:'no-store'});if(!r.ok)throw Error(r.status);"
     "const s=await r.json(),v=s.viron||{},d=s.dolphin||{};const busy=pending||s.scanning||v.busy||d.busy||!s.ready;"
     "scan.disabled=save.disabled=pollSave.disabled=busy;read.disabled=busy||!v.configured;"
-    "const ph=el('phWriteValue'),orp=el('orpWriteValue');"
-    "if(v.valid){ph.min=Math.max(7.2,v.ph_min);ph.max=Math.min(7.8,v.ph_max);orp.min=Math.max(400,v.orp_min_target);orp.max=Math.min(800,v.orp_max_target);"
-    "if(!ph.value)ph.value=v.ph_target;if(!orp.value)orp.value=v.orp_target;}"
-    "el('phWriteBtn').disabled=busy||!v.fresh||!v.ph_auto;el('orpWriteBtn').disabled=busy||!v.fresh||!v.orp_auto;el('resetStats').disabled=busy||!v.fresh;el('dismissInfo').disabled=busy||!v.fresh||!v.info_message;el('reverseCell').disabled=busy||!v.fresh||!v.cell_running;el('acidInhibit').disabled=busy||!v.fresh||!v.ph_auto||v.acid_inhibit_status!==0;el('rawTrace').disabled=busy;el('rawTrace').textContent=v.trace_raw?'Disable full raw BLE logging':'Enable full raw BLE logging';el('rawTrace').dataset.enabled=v.trace_raw?'1':'0';el('rawTraceState').textContent=v.trace_raw?'Raw mode ON':'Routine mode';"
+    "el('resetStats').disabled=busy||!v.fresh;el('dismissInfo').disabled=busy||!v.fresh||!v.info_message;el('reverseCell').disabled=busy||!v.fresh||!v.cell_running;el('acidInhibit').disabled=busy||!v.fresh||!v.ph_auto||v.acid_inhibit_status!==0;el('rawTrace').disabled=busy;el('rawTrace').textContent=v.trace_raw?'Disable full raw BLE logging':'Enable full raw BLE logging';el('rawTrace').dataset.enabled=v.trace_raw?'1':'0';el('rawTraceState').textContent=v.trace_raw?'Raw mode ON':'Routine mode';"
     "chip(s.scanning?'Scanning':!s.ready?'Bluetooth unavailable':v.fresh?'Viron BLE ready':v.error?'Viron BLE unavailable':v.valid?'Viron BLE stale':'Bluetooth ready',s.scanning?'warn':!s.ready?'bad':v.fresh?'ok':v.error?'bad':v.valid?'warn':'');"
     "el('pollChip').textContent=v.poll_enabled?'Polling every '+v.poll_seconds+' s':'Polling off';"
     "el('bleScanStatus').textContent=s.scanning?'Scanning…':(s.devices||[]).length?(s.devices||[]).length+' devices':'';"
@@ -2615,7 +2608,7 @@ static const char BLE_PAGE[] =
     "const dr=[['Notifications',d.notifications||0],['Consecutive failures',d.consecutive_failures||0]];if(d.valid){"
     "const filter=d.filter_raw<=100?d.filter_raw+'% (reported)':d.filter_raw===101?'Sensor fault':d.filter_raw===102?'Not available':'Unknown ('+d.filter_raw+')';"
     "dr.push(['Sample device',d.sample_address],['Sample age',d.age_seconds+' s'+(d.fresh?'':' (last known; stale)')],['Robot state',name(['Init','Mapping','Scanning','Recovery','Finished','Fault','Programming','Not connected'],d.motor_state)],['Power supply',name(['Off','On','Weekly hold','Delay hold','Programming','Cleaning','Sleep'],d.power_state)],['Filter',filter],['Cleaning mode',name(modes,d.cleaning_mode)],['Configured cycle',d.cycle_minutes+' min'],['Connection RSSI',d.rssi!=null?d.rssi+' dBm':'—']);}fill('dolphinData',dr);"
-    "}catch(e){chip('Bluetooth status unavailable','bad');scan.disabled=save.disabled=read.disabled=pollSave.disabled=el('phWriteBtn').disabled=el('orpWriteBtn').disabled=el('resetStats').disabled=el('dismissInfo').disabled=el('reverseCell').disabled=el('acidInhibit').disabled=el('rawTrace').disabled=true;"
+    "}catch(e){chip('Bluetooth status unavailable','bad');scan.disabled=save.disabled=read.disabled=pollSave.disabled=el('resetStats').disabled=el('dismissInfo').disabled=el('reverseCell').disabled=el('acidInhibit').disabled=el('rawTrace').disabled=true;"
     "el('dolphinStart').disabled=el('dolphinStop').disabled=el('dolphinSave').disabled=el('dolphinRead').disabled=el('dolphinPoll').disabled=true;document.querySelectorAll('.dolphin-probe').forEach(b=>b.disabled=true);"
     "el('vironLive').hidden=true;el('vironEmpty').hidden=false;el('vironEmpty').textContent='Cannot retrieve readings.';}finally{loading=false;}}"
     "async function probeDolphin(d){if(pending)return;pending=true;document.querySelectorAll('.dolphin-probe').forEach(b=>b.disabled=true);try{const r=await fetch('/ble/scan?dolphin='+d.address+'&type='+d.address_type,{method:'POST',headers:{'X-Pool-Control':'1'}});if(!r.ok)throw Error(await r.text());msg('Dolphin probe started',false);}catch(e){msg(e.message,true);}finally{pending=false;await refresh();}}"
@@ -2623,14 +2616,12 @@ static const char BLE_PAGE[] =
     "el('dolphinSave').onclick=()=>dolphinAction('save');el('dolphinRead').onclick=()=>dolphinAction('read');el('dolphinPoll').onclick=()=>dolphinAction(el('dolphinPoll').dataset.on==='1'?'poll_off':'poll_on');"
     "el('dolphinStart').onclick=()=>{if(confirm('Robot fully submerged and nobody swimming? Start cleaning?'))dolphinAction('start');};"
     "el('dolphinStop').onclick=()=>{if(confirm('Stop Dolphin cleaning?'))dolphinAction('stop');};"
-    "async function post(url,body){if(pending)return;pending=true;scan.disabled=save.disabled=read.disabled=pollSave.disabled=el('phWriteBtn').disabled=el('orpWriteBtn').disabled=el('resetStats').disabled=el('dismissInfo').disabled=el('reverseCell').disabled=el('acidInhibit').disabled=el('rawTrace').disabled=true;"
+    "async function post(url,body){if(pending)return;pending=true;scan.disabled=save.disabled=read.disabled=pollSave.disabled=el('resetStats').disabled=el('dismissInfo').disabled=el('reverseCell').disabled=el('acidInhibit').disabled=el('rawTrace').disabled=true;"
     "try{const opt={method:'POST'};if(body){opt.headers={'Content-Type':'application/json'};opt.body=JSON.stringify(body);}"
     "const r=await fetch(url,opt);if(!r.ok)throw Error(await r.text());"
     "if(url==='/ble/scan'){hasScanned=true;lastDevices='';}msg(body&&body.action==='save'?'Device saved':body&&body.action==='poll'?'Polling settings saved':body&&body.action==='read'?'Reading started':body&&(body.action.startsWith('set_')||['reset_stats','dismiss_info','reverse_cell','inhibit_acid'].includes(body.action))?'Write requested; awaiting BLE readback':body&&body.action==='trace_raw'?'Trace mode updated':'Scan started',false);"
     "if(body&&body.action==='save')code.value='';}catch(e){msg(e.message,true);}finally{pending=false;await refresh();}}"
     "el('pollForm').onsubmit=e=>{e.preventDefault();post('/ble/viron',{action:'poll',enabled:el('pollEnabled').checked,seconds:Number(el('pollSeconds').value)});};"
-    "el('phWrite').onsubmit=e=>{e.preventDefault();const v=Number(el('phWriteValue').value);if(confirm('Change chlorinator pH target to '+v+'?'))post('/ble/viron',{action:'set_ph',value:Math.round(v*10)});};"
-    "el('orpWrite').onsubmit=e=>{e.preventDefault();const v=Number(el('orpWriteValue').value);if(confirm('Change chlorinator ORP target to '+v+' mV?'))post('/ble/viron',{action:'set_orp',value:v});};"
     "el('resetStats').onclick=()=>{if(confirm('Permanently reset chlorinator statistics? Export the trace first.'))post('/ble/viron',{action:'reset_stats',confirm:true});};"
     "el('dismissInfo').onclick=()=>{if(confirm('Dismiss the chlorinator information message? This does not resolve its cause.'))post('/ble/viron',{action:'dismiss_info',confirm:true});};"
     "el('reverseCell').onclick=()=>{if(confirm('Trigger one cell reversal? Avoid repeated reversals.'))post('/ble/viron',{action:'reverse_cell',confirm:true});};"

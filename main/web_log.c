@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include "lwip/sockets.h"
 
 static const char *TAG = "WEB_LOG";
 
@@ -179,7 +180,8 @@ static char s_tx_cmd[WEB_LOG_RX_MAX + 1];  // Sender-task only
 
 static void drain_ring_to_clients(void)
 {
-    while (atomic_load(&s_client_count) > 0) {
+    // Bound queued work per wake so normal HTTP requests get scheduling opportunities.
+    for (unsigned batch=0;batch<2&&atomic_load(&s_client_count)>0;batch++) {
         if (xSemaphoreTake(s_ring_mutex, pdMS_TO_TICKS(MUTEX_TIMEOUT_MS)) != pdTRUE) {
             break;
         }
@@ -259,7 +261,11 @@ static esp_err_t ws_log_handler(httpd_req_t *req)
             return ESP_FAIL;  // Closes the session
         }
         // Handshake complete — register this socket as a viewer
-        add_client(httpd_req_to_sockfd(req));
+        int fd=httpd_req_to_sockfd(req);
+        // A slow debug viewer must not monopolize the HTTP server task.
+        struct timeval timeout={.tv_sec=1,.tv_usec=0};
+        if(setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout))!=0)return ESP_FAIL;
+        add_client(fd);
         ESP_LOGI(TAG, "Log viewer connected (%d open)", s_num_clients);
         return ESP_OK;
     }

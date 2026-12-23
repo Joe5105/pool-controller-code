@@ -2281,43 +2281,13 @@ static const viron_entity_t viron_entities[]={
     {"acid_inhibit_text","BLE Acid dosing inhibit",NULL,NULL,false},
     {"acid_inhibit_minutes","BLE Acid inhibit remaining","min","duration",false},
 };
-static bool discover_viron_number(const char *id,const char *state,const char *availability,bool ph){
+static bool remove_viron_number(const char *id,bool ph){
     const char *key=ph?"ph_target":"orp_target";
-    char suffix[DEVICE_MAC_SUFFIX_LEN],uid[80],topic[192],command[128],bridge[96],tpl[96];
+    char suffix[DEVICE_MAC_SUFFIX_LEN],uid[80],topic[192];
     device_get_mac_suffix(suffix,sizeof(suffix));
     snprintf(uid,sizeof(uid),DISCOVERY_ID_PREFIX "_%s_ble_viron_%s_control",suffix,key);
     snprintf(topic,sizeof(topic),"homeassistant/number/%s/%s/config",id,uid);
-    snprintf(command,sizeof(command),"pool/%s/ble/viron/%s/set",id,key);
-    snprintf(bridge,sizeof(bridge),"pool/%s/availability",id);
-    snprintf(tpl,sizeof(tpl),"{{ value_json.%s }}",key);
-    cJSON *root=cJSON_CreateObject();if(!root)return false;
-    cJSON_AddStringToObject(root,"name",ph?"BLE pH Target Control":"BLE ORP Target Control");
-    cJSON_AddStringToObject(root,"icon",ph?"mdi:ph":"mdi:water-check");
-    cJSON_AddStringToObject(root,"state_topic",state);
-    cJSON_AddStringToObject(root,"command_topic",command);
-    cJSON_AddStringToObject(root,"value_template",tpl);
-    cJSON_AddBoolToObject(root,"optimistic",false);
-    cJSON_AddBoolToObject(root,"retain",false);
-    cJSON_AddStringToObject(root,"mode","box");
-    cJSON_AddNumberToObject(root,"min",ph?7.2:400);
-    cJSON_AddNumberToObject(root,"max",ph?7.8:800);
-    cJSON_AddNumberToObject(root,"step",ph?0.1:10);
-    if(!ph)cJSON_AddStringToObject(root,"unit_of_measurement","mV");
-    add_entity_ids(root,"number",suffix,uid,"ble_viron_%s_control",key);
-    cJSON *av=cJSON_AddArrayToObject(root,"availability");
-    cJSON *a=cJSON_CreateObject(),*b=cJSON_CreateObject(),*c=cJSON_CreateObject();
-    if(!av||!a||!b||!c){cJSON_Delete(a);cJSON_Delete(b);cJSON_Delete(c);cJSON_Delete(root);return false;}
-    cJSON_AddStringToObject(a,"topic",bridge);cJSON_AddItemToArray(av,a);
-    cJSON_AddStringToObject(b,"topic",availability);cJSON_AddItemToArray(av,b);
-    cJSON_AddStringToObject(c,"topic",state);
-    cJSON_AddStringToObject(c,"value_template",ph?"{{ 'online' if value_json.ph_auto else 'offline' }}":"{{ 'online' if value_json.orp_auto else 'offline' }}");
-    cJSON_AddItemToArray(av,c);
-    cJSON_AddStringToObject(root,"availability_mode","all");
-    cJSON_AddItemToObject(root,"device",build_device_cjson(id,suffix));
-    char *json=cJSON_PrintUnformatted(root);cJSON_Delete(root);
-    if(!json)return false;
-    esp_err_t rc=mqtt_publish(topic,json,1,true);cJSON_free(json);
-    return rc==ESP_OK;
+    return mqtt_publish(topic,"",1,true)==ESP_OK;
 }
 static bool discover_viron(const char *id,const char *state,const char *availability,unsigned expire){
     char suffix[DEVICE_MAC_SUFFIX_LEN];device_get_mac_suffix(suffix,sizeof(suffix));
@@ -2358,7 +2328,7 @@ static bool discover_viron(const char *id,const char *state,const char *availabi
         esp_err_t rc=mqtt_publish(topic,json,1,true);cJSON_free(json);
         if(rc!=ESP_OK)return false;
     }
-    return discover_viron_number(id,state,availability,true)&&discover_viron_number(id,state,availability,false);
+    return remove_viron_number(id,true)&&remove_viron_number(id,false);
 }
 void mqtt_publish_viron_ble(void){
     static bool discovered, online;
@@ -2422,9 +2392,15 @@ static const viron_entity_t dolphin_entities[]={
     {"mode_text","Dolphin Cleaning mode",NULL,NULL,false},
     {"filter_percent","Dolphin Filter fullness","%",NULL,false},
     {"filter_text","Dolphin Filter status",NULL,NULL,false},
+    {"filter_raw","Dolphin Filter raw",NULL,NULL,false},
+    {"age_seconds","Dolphin Sample age","s","duration",false},
     {"cycle_minutes","Dolphin Configured cycle","min","duration",false},
     {"rssi","Dolphin Bluetooth signal","dBm","signal_strength",false},
 };
+static bool dolphin_cached_entity(const char *key){
+    return !strcmp(key,"filter_percent")||!strcmp(key,"filter_text")||
+           !strcmp(key,"filter_raw")||!strcmp(key,"age_seconds");
+}
 static bool discover_dolphin(const char *id,const char *state,const char *availability){
     char suffix[DEVICE_MAC_SUFFIX_LEN],bridge[96];
     device_get_mac_suffix(suffix,sizeof(suffix));
@@ -2445,13 +2421,15 @@ static bool discover_dolphin(const char *id,const char *state,const char *availa
             cJSON_AddStringToObject(root,"state_class","measurement");
             cJSON_AddStringToObject(root,"entity_category","diagnostic");
         }
-        cJSON_AddNumberToObject(root,"expire_after",180);
+        bool cached=dolphin_cached_entity(e->key);
+        if(!cached)cJSON_AddNumberToObject(root,"expire_after",180);
+        if(!strcmp(e->key,"filter_raw")||!strcmp(e->key,"age_seconds"))cJSON_AddStringToObject(root,"entity_category","diagnostic");
         add_entity_ids(root,"sensor",suffix,uid,"ble_dolphin_%s",e->key);
         cJSON *av=cJSON_AddArrayToObject(root,"availability");
         cJSON *a=cJSON_CreateObject(),*b=cJSON_CreateObject();
         if(!av||!a||!b){cJSON_Delete(a);cJSON_Delete(b);cJSON_Delete(root);return false;}
         cJSON_AddStringToObject(a,"topic",bridge);cJSON_AddItemToArray(av,a);
-        cJSON_AddStringToObject(b,"topic",availability);cJSON_AddItemToArray(av,b);
+        if(!cached){cJSON_AddStringToObject(b,"topic",availability);cJSON_AddItemToArray(av,b);}else cJSON_Delete(b);
         cJSON_AddStringToObject(root,"availability_mode","all");
         cJSON_AddItemToObject(root,"device",build_device_cjson(id,suffix));
         char *json=cJSON_PrintUnformatted(root);cJSON_Delete(root);
@@ -2463,7 +2441,7 @@ static bool discover_dolphin(const char *id,const char *state,const char *availa
 }
 void mqtt_publish_dolphin_ble(void){
     static bool discovered,online;
-    static unsigned retry;
+    static unsigned retry,refresh;
     static double last_sample;
     if(!mqtt_client_is_connected()){discovered=false;online=false;last_sample=0;retry=0;return;}
     cJSON *root=cJSON_CreateObject();if(!root)return;
@@ -2482,7 +2460,8 @@ void mqtt_publish_dolphin_ble(void){
         discovered=true;online=false;last_sample=0;
     }
     double seq=cJSON_GetNumberValue(cJSON_GetObjectItem(j,"sample_id"));
-    if(fresh&&seq&&seq!=last_sample){
+    bool cached=cJSON_IsTrue(cJSON_GetObjectItem(j,"valid"))&&cJSON_IsTrue(cJSON_GetObjectItem(j,"saved_match"));
+    if(cached&&seq&&(seq!=last_sample||++refresh>=15)){
         cJSON *out=cJSON_CreateObject();if(!out){cJSON_Delete(root);return;}
         for(unsigned i=0;i<sizeof(dolphin_entities)/sizeof(dolphin_entities[0]);i++){
             const char *key=dolphin_entities[i].key;
@@ -2490,9 +2469,9 @@ void mqtt_publish_dolphin_ble(void){
             if(value)cJSON_AddItemToObject(out,key,cJSON_Duplicate(value,true));
         }
         char *json=cJSON_PrintUnformatted(out);cJSON_Delete(out);
-        if(json){if(mqtt_publish(state,json,1,false)==ESP_OK)last_sample=seq;cJSON_free(json);}
+        if(json){if(mqtt_publish(state,json,1,false)==ESP_OK){last_sample=seq;refresh=0;}cJSON_free(json);}
     }
     if(fresh&&seq&&last_sample==seq&&!online&&mqtt_publish(av,"online",1,true)==ESP_OK)online=true;
-    if(!fresh&&online&&mqtt_publish(av,"offline",1,true)==ESP_OK){online=false;last_sample=0;}
+    if(!fresh&&online&&mqtt_publish(av,"offline",1,true)==ESP_OK)online=false;
     cJSON_Delete(root);
 }
