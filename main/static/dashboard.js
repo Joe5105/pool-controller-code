@@ -167,6 +167,9 @@
     if (c.previous_day_cell_load != null) r += row('Previous day cell load', c.previous_day_cell_load + '%');
     if (c.chlor_output_level != null) r += row('Chlorine output level', c.chlor_output_level);
     h += rows(r);
+    if(c.ph_control) h+=rows(row('pH target','<button id="ph-target">Set target</button>'));
+    if(c.orp_control) h+=rows(row('ORP target','<button id="orp-target">Set target</button>'));
+    if(d.viron?.configured) h+=rows(row('Viron BLE',d.viron.fresh?'Ready':'Last known / unavailable'));
     if (h) out.push(card('droplet', 'Water chemistry', h));
 
     // Equipment
@@ -207,6 +210,14 @@
     $('cards').innerHTML = out.length
       ? out.join('')
       : '<p class="muted">No pool data yet. Readings appear here as the controller reports them on the bus.</p>';
+    for(const [kind,current] of [['ph',c.ph_setpoint],['orp',c.orp_setpoint]]){
+      const button=$(kind+'-target');
+      if(button) button.onclick=async()=>{
+        const value=prompt(kind==='ph'?'pH target (7.2–7.8)':'ORP target (200–800 mV, step 5)',current);
+        if(value===null||!confirm('Change chemical dosing target to '+value+'?'))return;
+        try{const r=await fetch('/chlorinator/target?kind='+kind,{method:'POST',headers:{'X-Pool-Control':'1'},body:value});const j=await r.json();alert(j.success?'Command transmitted; verify readback.':'Command rejected');load();}catch(e){alert('Outcome unknown; check reported target before retrying.');}
+      };
+    }
     $('mode').innerHTML =
       (d.mode ? '<span class="pill auto">' + esc(d.mode) + ' mode</span>' : '') +
       (d.service_mode ? ' <span class="pill warn">Service mode</span>' : '');

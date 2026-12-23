@@ -1960,7 +1960,7 @@ static bool discover_dolphin(const char *id,const char *state,const char *availa
         bool cached=dolphin_cached_entity(e->key);
         if(!cached)cJSON_AddNumberToObject(root,"expire_after",180);
         if(!strcmp(e->key,"filter_raw")||!strcmp(e->key,"age_seconds"))cJSON_AddStringToObject(root,"entity_category","diagnostic");
-        add_entity_ids(root,"sensor",suffix,uid,"ble_dolphin_%s",e->key);
+        char slug[80];snprintf(slug,sizeof(slug),"ble_dolphin_%s",e->key);add_entity_ids(root,"sensor",suffix,uid,slug);
         cJSON *av=cJSON_AddArrayToObject(root,"availability");
         cJSON *a=cJSON_CreateObject(),*b=cJSON_CreateObject();
         if(!av||!a||!b){cJSON_Delete(a);cJSON_Delete(b);cJSON_Delete(root);return false;}

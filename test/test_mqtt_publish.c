@@ -107,3 +107,5 @@ int main(void)
     puts("MQTT publisher: independent sensors, unchanged samples, not-connected nulls, Safety Backwash and forget passed");
     return 0;
 }
+
+void mqtt_publish_viron_setpoint_control(bool ph){(void)ph;}

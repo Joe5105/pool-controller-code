@@ -483,7 +483,7 @@ bool chlorinator_setpoint_send(bool ph,const char *data,int len){
         xSemaphoreGive(s_pool_state_mutex);
     }
     if(!ready)return false;
-    uint8_t cmd[]={0x02,SELF_DEVICE_ID_HI,SELF_DEVICE_ID_LO,0xff,0xff,0x80,0,0x1e,0x0f,0,ph?1:2,n&255,n>>8,0,3};
+    uint8_t cmd[]={0x02,ADDR_HI(ADDR_SELF),ADDR_LO(ADDR_SELF),0xff,0xff,0x80,0,0x1e,0x0f,0,ph?1:2,n&255,n>>8,0,3};
     for(int i=0;i<9;i++)cmd[9]+=cmd[i];
     cmd[13]=cmd[10]+cmd[11]+cmd[12];
     return bus_send_bytes(cmd,sizeof(cmd))==sizeof(cmd);
